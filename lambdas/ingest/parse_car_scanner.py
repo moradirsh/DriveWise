@@ -1,3 +1,4 @@
+# Reads Car Scanner app exports, keeps only the sensors we care about, and converts everything to metric units.
 """Adapter: Car Scanner ELM OBD2 CSV -> canonical readings.
 
 Input format (observed 2026-11-05 to 2026-11-09):

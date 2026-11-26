@@ -1,3 +1,4 @@
+# Tests that trip stats land in the right bucket: cold engine, idling, cruising, or accelerating.
 from lambdas.ingest.trip_summary import summarize_trip
 
 

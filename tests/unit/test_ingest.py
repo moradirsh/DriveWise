@@ -1,3 +1,4 @@
+# Tests for the A30M scanner reader and the time-bucket aggregation (despite the name, not the Lambda handler).
 import os
 import sys
 

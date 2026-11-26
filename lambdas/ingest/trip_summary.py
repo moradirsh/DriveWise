@@ -1,3 +1,4 @@
+# Boils a whole drive down to one set of stats per sensor, split into all / warmed-up idle / warmed-up cruising.
 """Per-trip summaries, split by driving condition.
 
 Fuel trims etc. only mean something when the engine is warm and the car is at

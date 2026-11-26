@@ -1,3 +1,4 @@
+# Defines everything DriveWise runs on in AWS: where uploads land, where trip results are stored, and the Lambda that connects them.
 """DriveWise Phase 1: S3 raw bucket -> ingest Lambda -> DynamoDB.
 
 See docs/decisions/0001 (S3 + DynamoDB) and 0003 (key design).

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Starting point for CDK: creates the DriveWise stack in us-west-2 and tags everything so it's easy to find in the AWS console.
 import os
 import aws_cdk as cdk
 from infra.infra_stack import InfraStack

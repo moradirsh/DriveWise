@@ -1,3 +1,4 @@
+# Tests for the Car Scanner reader: unit conversions, filtering, timestamps, and odd filenames.
 import os
 import sys
 from datetime import datetime

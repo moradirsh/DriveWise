@@ -1,3 +1,4 @@
+# Tests the Lambda with fake S3 and DynamoDB: a new drive gets saved, and the same drive uploaded twice is skipped.
 import shutil
 from pathlib import Path
 

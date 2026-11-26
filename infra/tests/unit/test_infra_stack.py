@@ -1,3 +1,4 @@
+# Checks the AWS setup before deploying: buckets stay private, permissions stay tight, and nothing quietly costs money while idle.
 """Assertions on the synthesized CloudFormation template (no AWS calls).
 
 Run from infra/: python -m pytest -q

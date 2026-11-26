@@ -1,3 +1,4 @@
+# Squashes raw readings into small time buckets (min/max/average). Not used by the Lambda anymore; handy for poking at raw drives.
 """Collapse raw readings into min/max/mean/count per parameter per time bucket.
 
 Raw data stays in S3; only these aggregates (or per-trip summaries) go to

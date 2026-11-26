@@ -1,3 +1,4 @@
+# The Lambda itself: when a drive CSV lands in S3, it reads it, summarizes the trip, and saves it to DynamoDB exactly once.
 """S3 -> DynamoDB ingest.
 
 Key layout expected: raw/vehicle_id=<id>/date=YYYY-MM-DD/<file>.csv

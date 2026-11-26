@@ -1,3 +1,4 @@
+# Reads CSVs from the XTool A30M scanner and turns them into a simple list of readings.
 """Adapter: XTool AnyScan A30M live-data CSV -> generic readings.
 
 Input format (observed 2026-10-31):
