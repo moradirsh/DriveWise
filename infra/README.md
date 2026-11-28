@@ -3,9 +3,10 @@
 One stack, `DriveWiseStack`, in us-west-2. Everything in it is billed per use,
 so it costs close to nothing when idle.
 
-## Phase 1: ingest path
+## Ingest path
 ```
-upload CSV -> S3 RawBucket (raw/...) -> S3 event (raw/*.csv) -> IngestFn -> DynamoDB Table (+GSI1)
+upload CSV -> S3 RawBucket (raw/*.csv) -> IngestQueue -> IngestFn -> DynamoDB Table (+GSI1)
+                                              └─ 3 failures -> IngestDLQ -> alarm (optional email)
 ```
 
 | Resource | Notes |
@@ -15,6 +16,8 @@ upload CSV -> S3 RawBucket (raw/...) -> S3 event (raw/*.csv) -> IngestFn -> Dyna
 | `IngestFn` | Python 3.13, arm64, 512 MB, 60 s. Code is `lambdas/ingest/` plus `lambdas/ingest/requirements.txt`. |
 | `IngestLogs` | 14-day retention (Lambda's default keeps logs forever). |
 | IAM | Read `raw/*` only. DynamoDB `GetItem`, `PutItem` and `BatchWriteItem` only. |
+| `IngestQueue` | S3 events land here. Visibility timeout 360 s (6x the Lambda timeout). Lambda reads batches of 5 and reports partial failures. |
+| `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and
 targets Linux arm64 wheels, so it gives the same result from Windows or
@@ -24,12 +27,22 @@ CloudShell.
 ```bash
 cd DriveWise && git pull
 cd infra
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+# CloudShell's home dir is ~1 GB, so keep the venv in /tmp (recreate it after a restart)
+python3 -m venv /tmp/cdkvenv && source /tmp/cdkvenv/bin/activate
+pip install --no-cache-dir -r requirements.txt
 cdk diff            # review what will change
-cdk deploy
+cdk deploy                               # or: cdk deploy -c alert_email=you@example.com
 ./smoke_test.sh     # upload the sample twice; expect 1 trip, then "duplicate"
+./smoke_test.sh --dlq   # also: a broken CSV must reach the DLQ (~20 min)
 ```
+
+With `alert_email`, AWS sends a confirmation email; click it or alarms won't
+be delivered. Replay dead-lettered files after a fix with "Start DLQ redrive"
+in the SQS console.
+
+Out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* cdk.out`.
+Stack "does not exist": the CLI uses the console's region; the stack lives in
+us-west-2 (`export AWS_REGION=us-west-2`).
 
 ## Test (no AWS needed)
 ```bash

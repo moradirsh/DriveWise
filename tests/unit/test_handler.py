@@ -1,4 +1,5 @@
 # Tests the Lambda with fake S3 and DynamoDB: a new drive gets saved, and the same drive uploaded twice is skipped.
+import json
 import shutil
 from pathlib import Path
 
@@ -76,3 +77,42 @@ def test_lambda_handler_decodes_s3_event_key(monkeypatch):
     ev = {"Records": [{"s3": {"bucket": {"name": "b"},
                               "object": {"key": "raw/vehicle_id=my+car/date=2026-11-07/t%3D1.csv"}}}]}
     assert h.handler(ev) == [{"key": "raw/vehicle_id=my car/date=2026-11-07/t=1.csv"}]
+
+
+def _sqs_event(*bodies):
+    return {"Records": [{"eventSource": "aws:sqs", "messageId": f"m{i}", "body": json.dumps(b)}
+                        for i, b in enumerate(bodies)]}
+
+
+def _s3_body(key):
+    return {"Records": [{"s3": {"bucket": {"name": "b"}, "object": {"key": key}}}]}
+
+
+def test_sqs_only_failed_message_is_reported(monkeypatch):
+    def fake_ingest(bucket, key):
+        if "bad" in key:
+            raise ValueError("unexpected unit")
+        return {"status": "ingested"}
+    monkeypatch.setattr(h, "ingest_object", fake_ingest)
+    ev = _sqs_event(_s3_body("raw/vehicle_id=a/date=2026-11-07/good.csv"),
+                    _s3_body("raw/vehicle_id=a/date=2026-11-07/bad.csv"))
+    assert h.handler(ev) == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
+
+
+def test_sqs_all_good_reports_no_failures(monkeypatch):
+    monkeypatch.setattr(h, "ingest_object", lambda bucket, key: {"status": "ingested"})
+    ev = _sqs_event(_s3_body("raw/vehicle_id=a/date=2026-11-07/t.csv"))
+    assert h.handler(ev) == {"batchItemFailures": []}
+
+
+def test_sqs_s3_test_event_is_ignored(monkeypatch):
+    def boom(bucket, key):
+        raise AssertionError("should not ingest a test event")
+    monkeypatch.setattr(h, "ingest_object", boom)
+    ev = _sqs_event({"Service": "Amazon S3", "Event": "s3:TestEvent", "Bucket": "b"})
+    assert h.handler(ev) == {"batchItemFailures": []}
+
+
+def test_sqs_malformed_body_is_a_failure_not_a_crash():
+    ev = {"Records": [{"eventSource": "aws:sqs", "messageId": "x", "body": "not json"}]}
+    assert h.handler(ev) == {"batchItemFailures": [{"itemIdentifier": "x"}]}

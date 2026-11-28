@@ -113,13 +113,39 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
             os.remove(path)
 
 
-def handler(event, context=None):
+def _ingest_s3_records(s3_records):
     results = []
-    for rec in event.get("Records", []):
+    for rec in s3_records:
         bucket = rec["s3"]["bucket"]["name"]
         key = unquote_plus(rec["s3"]["object"]["key"])
         result = ingest_object(bucket, key)
-        # S3 invokes asynchronously, so the return value is discarded; log it.
+        # Async invocation discards the return value, so log it.
         print(json.dumps({"key": key, **result}))
         results.append(result)
     return results
+
+
+def handler(event, context=None):
+    """Entry point. Accepts SQS messages wrapping S3 events (deployed path) or a
+    direct S3 event (tests / manual invoke).
+
+    SQS: each message is handled on its own. A failing message is reported in
+    batchItemFailures so only it is retried; after 3 failed receives SQS moves it
+    to the dead-letter queue. Successful messages in the same batch are deleted.
+    """
+    records = event.get("Records", [])
+    if not records or records[0].get("eventSource") != "aws:sqs":
+        return _ingest_s3_records(records)
+
+    failures = []
+    for msg in records:
+        try:
+            body = json.loads(msg["body"])
+            if body.get("Event") == "s3:TestEvent":  # sent once when the notification is created
+                continue
+            _ingest_s3_records(body.get("Records", []))
+        except Exception as e:
+            print(json.dumps({"status": "failed", "messageId": msg["messageId"],
+                              "error": f"{type(e).__name__}: {e}"}))
+            failures.append({"itemIdentifier": msg["messageId"]})
+    return {"batchItemFailures": failures}

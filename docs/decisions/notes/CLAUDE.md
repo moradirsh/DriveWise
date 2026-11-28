@@ -50,6 +50,10 @@ Caching belongs on a future read API. Athena was deliberately skipped.
 ## Deploying
 Deploys run from AWS CloudShell (Node 22, `cdk deploy`); `cdk destroy` when done experimenting.
 CloudShell home is about 1 GB, so install Node with `nvm install 22 -b` (binary only).
+Keep the CDK venv out of home: `python3 -m venv /tmp/cdkvenv && source /tmp/cdkvenv/bin/activate &&
+pip install --no-cache-dir -r ~/DriveWise/infra/requirements.txt` (redo after CloudShell restarts).
+If out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* infra/cdk.out`.
+CloudShell's CLI region = the console's region; the stack is in us-west-2 (smoke_test.sh pins it).
 
 ## Status
 Done: repo, parsers, aggregation, CDK scaffold deployed, ingest handler and trip summaries
@@ -58,12 +62,13 @@ Next (roadmap revised 2026-11-14):
 0. (done 2026-11-16) Housekeeping: handler/trip_summary committed, ADR 0001 accepted, README updated.
 1. (done 2026-11-16) ADR 0003 written. Consequence for step 4: baseline/detect must ignore SUM items
    whose trip_id has no TRIP item (uncommitted ingests are visible through GSI1).
-2. Phase 1 CDK stack: S3 bucket (public access blocked, lifecycle), DynamoDB table + GSI1,
-   Python ingest Lambda (bundle `tzdata`), S3 notification on `raw/` for `.csv`, least-privilege
-   grants, Lambda log retention set (default is never-expire). Deploy and test with the sample CSV,
-   then upload it twice to prove duplicates are skipped; script that test for the README.
-3. SQS + DLQ between S3 and ingest (moved up from step 5): a malformed CSV or the ADR 0002
-   unit-mismatch error must land somewhere visible, not fail silently.
+2. (done 2026-11-28) Phase 1 CDK stack deployed (S3 raw bucket, DynamoDB + GSI1, ingest Lambda,
+   S3 trigger on raw/*.csv, least-privilege IAM, 14-day logs). `infra/smoke_test.sh` passed in
+   CloudShell: sample CSV -> 1 TRIP + 25 SUM items; second upload skipped as duplicate.
+3. (code done 2026-11-28, ADR 0004; NOT yet deployed) SQS + DLQ between S3 and ingest:
+   S3 -> IngestQueue (vis 360 s) -> IngestFn (batch 5, batchItemFailures) -> after 3 receives
+   IngestDLQ (14 d) -> alarm, optional email via `cdk deploy -c alert_email=...`.
+   Verify: `./smoke_test.sh` then `./smoke_test.sh --dlq` (~20 min) in CloudShell.
 4. Baseline/detect Lambdas (median/MAD, at least 5 trips, slope for drift), tested on synthetic
    drift data. First check on the real drives in `sample-data/private/` how many samples per trip
    survive the `warm_idle`/`warm_cruise` filters at 0.35-0.7 Hz.

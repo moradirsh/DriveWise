@@ -87,15 +87,70 @@ def test_logs_expire(template):
     template.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 14})
 
 
-def test_s3_triggers_lambda_only_for_raw_csv(template):
-    template.has_resource_properties("Custom::S3BucketNotifications", {
-        "NotificationConfiguration": {"LambdaFunctionConfigurations": [Match.object_like({
-            "Events": ["s3:ObjectCreated:*"],
-        })]},
-    })
+def test_s3_sends_only_raw_csv_to_the_queue(template):
     config = list(template.find_resources("Custom::S3BucketNotifications").values())[0]
-    rules = config["Properties"]["NotificationConfiguration"]["LambdaFunctionConfigurations"][0]["Filter"]["Key"]["FilterRules"]
+    nc = config["Properties"]["NotificationConfiguration"]
+    # S3 no longer invokes the Lambda directly; everything goes through SQS.
+    assert "LambdaFunctionConfigurations" not in nc
+    [qc] = nc["QueueConfigurations"]
+    assert qc["Events"] == ["s3:ObjectCreated:*"]
+    rules = qc["Filter"]["Key"]["FilterRules"]
     assert {(r["Name"], r["Value"]) for r in rules} == {("prefix", "raw/"), ("suffix", ".csv")}
+
+
+def _queues(template):
+    queues = template.find_resources("AWS::SQS::Queue")
+    main = [q for q in queues.values() if "RedrivePolicy" in q["Properties"]]
+    dlq = [q for q in queues.values() if "RedrivePolicy" not in q["Properties"]]
+    assert len(main) == 1 and len(dlq) == 1, list(queues)
+    return main[0]["Properties"], dlq[0]["Properties"]
+
+
+def test_failed_messages_go_to_dlq_after_3_tries(template):
+    main, _ = _queues(template)
+    assert main["RedrivePolicy"]["maxReceiveCount"] == 3
+    assert "deadLetterTargetArn" in main["RedrivePolicy"]
+
+
+def test_visibility_timeout_is_6x_lambda_timeout(template):
+    main, _ = _queues(template)
+    fn = [f for f in template.find_resources("AWS::Lambda::Function").values()
+          if f["Properties"].get("Handler") == "handler.handler"][0]
+    assert main["VisibilityTimeout"] >= 6 * fn["Properties"]["Timeout"]
+
+
+def test_dlq_keeps_messages_14_days(template):
+    _, dlq = _queues(template)
+    assert dlq["MessageRetentionPeriod"] == 14 * 24 * 3600
+
+
+def test_lambda_reads_queue_with_partial_batch_failures(template):
+    template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+        "BatchSize": 5,
+        "FunctionResponseTypes": ["ReportBatchItemFailures"],
+    })
+
+
+def test_alarm_when_dlq_not_empty(template):
+    template.has_resource_properties("AWS::CloudWatch::Alarm", {
+        "MetricName": "ApproximateNumberOfMessagesVisible",
+        "Namespace": "AWS/SQS",
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+    })
+
+
+def test_no_email_topic_unless_alert_email_given(template):
+    template.resource_count_is("AWS::SNS::Topic", 0)
+
+
+def test_alert_email_wires_alarm_to_sns():
+    app = cdk.App(context={"aws:cdk:bundling-stacks": [], "alert_email": "a@example.com"})
+    t = Template.from_stack(InfraStack(app, "EmailStack",
+                            env=cdk.Environment(account="123456789012", region="us-west-2")))
+    t.has_resource_properties("AWS::SNS::Subscription", {"Protocol": "email", "Endpoint": "a@example.com"})
+    t.has_resource_properties("AWS::CloudWatch::Alarm", {"AlarmActions": Match.any_value()})
 
 
 def _ingest_policy_statements(template):
