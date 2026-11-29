@@ -99,6 +99,31 @@ conditional put. The other gets `ConditionalCheckFailed` and reports `duplicate`
   might miss the newest trip for a moment. That doesn't matter at
   trend-over-weeks timescales.
 
+## Update (2026-11-28): summary versions
+Changing what a summary contains (here, adding the `warm_highway` window)
+would leave existing trips summarized the old way. Re-uploading them would be
+skipped as a duplicate, and baselines would silently mix two definitions.
+
+- Trip and summary items carry `summary_version` (`SUMMARY_VERSION` in
+  `trip_summary.py`). Items written before this have no attribute and count
+  as version 1.
+- Ingest skips a trip only if its stored version is the same or newer.
+  Otherwise it rewrites the summaries (same keys) and then the trip item. The
+  commit-marker condition becomes
+  `attribute_not_exists(PK) OR attribute_not_exists(summary_version) OR summary_version < :v`,
+  so two concurrent re-summarizations still produce one winner, and an older
+  Lambda version can never downgrade a trip.
+- `infra/reprocess.sh <vehicle>` re-triggers ingest by copying each raw object
+  onto itself with new metadata. The bytes and `trip_id` are unchanged, and
+  no new IAM permissions are needed.
+
+Tradeoffs: while a reprocess is running, a trip can briefly have new summaries
+under an old trip item. Readers that care should check that the summary and
+trip `summary_version` match. A parameter that disappears from a new version
+would leave its old summary item behind. That can't happen today, because the
+parameter set comes from the allowlist, but the baseline code should filter
+summaries by version.
+
 ## Open questions
 - Baseline items (`BASE#<param>`) are not written yet. Their attributes
   (median, MAD, number of trips, computed_at) get decided with the baseline

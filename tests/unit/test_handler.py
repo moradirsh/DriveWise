@@ -36,10 +36,14 @@ class FakeTable:
             def put_item(s, Item): t.items[(Item["PK"], Item["SK"])] = Item
         return W()
 
-    def put_item(self, Item, ConditionExpression=None):
+    def put_item(self, Item, ConditionExpression=None, ExpressionAttributeValues=None):
         k = (Item["PK"], Item["SK"])
-        if k in self.items:
-            raise RuntimeError("ConditionalCheckFailedException")
+        old = self.items.get(k)
+        if old is not None:
+            v = (ExpressionAttributeValues or {}).get(":v")
+            upgradable = v is not None and int(old.get("summary_version", 1)) < v
+            if not upgradable:
+                raise RuntimeError("ConditionalCheckFailedException")
         self.items[k] = Item
 
 
@@ -116,3 +120,34 @@ def test_sqs_s3_test_event_is_ignored(monkeypatch):
 def test_sqs_malformed_body_is_a_failure_not_a_crash():
     ev = {"Records": [{"eventSource": "aws:sqs", "messageId": "x", "body": "not json"}]}
     assert h.handler(ev) == {"batchItemFailures": [{"itemIdentifier": "x"}]}
+
+
+def test_older_summary_version_is_resummarized(tmp_path, monkeypatch):
+    t = FakeTable()
+    monkeypatch.setattr(h.ts, "SUMMARY_VERSION", 1)
+    assert h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))["status"] == "ingested"
+    monkeypatch.setattr(h.ts, "SUMMARY_VERSION", 2)
+    res = h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))
+    assert res["status"] == "resummarized"
+    trips = [it for (pk, sk), it in t.items.items() if sk.startswith("TRIP#")]
+    assert len(trips) == 1 and trips[0]["summary_version"] == 2
+    assert all(it["summary_version"] == 2 for (pk, sk), it in t.items.items() if sk.startswith("SUM#"))
+    # and a third upload at the same version is a plain duplicate
+    assert h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))["status"] == "duplicate"
+
+
+def test_trip_without_version_counts_as_v1(tmp_path, monkeypatch):
+    t = FakeTable()
+    h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))
+    for it in t.items.values():  # simulate items written before versioning existed
+        it.pop("summary_version", None)
+    monkeypatch.setattr(h.ts, "SUMMARY_VERSION", 2)
+    assert h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))["status"] == "resummarized"
+
+
+def test_newer_stored_version_is_not_downgraded(tmp_path, monkeypatch):
+    t = FakeTable()
+    monkeypatch.setattr(h.ts, "SUMMARY_VERSION", 3)
+    h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))
+    monkeypatch.setattr(h.ts, "SUMMARY_VERSION", 2)  # e.g. an old Lambda version still running
+    assert h.ingest_object("b", KEY, s3=FakeS3(), table=t, tmp_dir=str(tmp_path))["status"] == "duplicate"

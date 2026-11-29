@@ -5,6 +5,8 @@ Key layout expected: raw/vehicle_id=<id>/date=YYYY-MM-DD/<file>.csv
 Idempotent: trip_id = sha256(file)[:16]; summaries are written first and the
 TRIP item last (conditional put) as the commit marker, so a crash mid-way
 leaves no trip item and a retry simply rewrites the same summaries.
+Versioned: a trip stored with an older SUMMARY_VERSION is re-summarized
+(same keys, overwritten) instead of skipped; same or newer version = duplicate.
 """
 import hashlib
 import json
@@ -16,10 +18,10 @@ from urllib.parse import unquote_plus
 
 try:
     from parse_car_scanner import parse_car_scanner_csv
-    from trip_summary import summarize_trip
+    import trip_summary as ts
 except ImportError:  # running from repo root (tests)
     from lambdas.ingest.parse_car_scanner import parse_car_scanner_csv
-    from lambdas.ingest.trip_summary import summarize_trip
+    from lambdas.ingest import trip_summary as ts
 
 KEY_RE = re.compile(r"vehicle_id=([^/]+)/date=(\d{4}-\d{2}-\d{2})/")
 
@@ -76,19 +78,20 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
         start_iso = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         trip_sk = f"TRIP#{start_iso}#{trip_id}"
 
+        version = ts.SUMMARY_VERSION
         # cheap duplicate check (exact-key; the conditional put below is the real guard)
         existing = table.get_item(Key={"PK": pk, "SK": trip_sk}).get("Item")
-        if existing:
+        if existing and int(existing.get("summary_version", 1)) >= version:
             return {"status": "duplicate", "trip_id": trip_id}
 
-        summary = summarize_trip(readings)
+        summary = ts.summarize_trip(readings)
         with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
             for param, s in summary.items():
                 bw.put_item(Item=to_ddb({
                     "PK": pk, "SK": f"SUM#{trip_id}#{param}",
                     "trip_id": trip_id, "parameter": param,
                     "unit": s["unit"], "windows": s["windows"],
-                    "start": start_iso,
+                    "start": start_iso, "summary_version": version,
                     "GSI1PK": f"{pk}#PARAM#{param}", "GSI1SK": start_iso,
                 }))
 
@@ -100,14 +103,20 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
                     "s3_key": key, "source": "car_scanner",
                     "n_readings": len(readings), "n_params": len(summary),
                     "dropped_params": len(parsed["dropped"]),
+                    "summary_version": version,
                 }),
-                ConditionExpression="attribute_not_exists(PK)",
+                # New trip, or one summarized by an older version (items written
+                # before versioning have no summary_version = version 1).
+                ConditionExpression=("attribute_not_exists(PK) OR attribute_not_exists(summary_version)"
+                                     " OR summary_version < :v"),
+                ExpressionAttributeValues={":v": version},
             )
         except Exception as e:  # lost a race with a concurrent identical upload
             if "ConditionalCheckFailed" in str(e):
                 return {"status": "duplicate", "trip_id": trip_id}
             raise
-        return {"status": "ingested", "trip_id": trip_id, "params": len(summary)}
+        status = "resummarized" if existing else "ingested"
+        return {"status": status, "trip_id": trip_id, "params": len(summary), "summary_version": version}
     finally:
         if os.path.exists(path):
             os.remove(path)

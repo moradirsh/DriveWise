@@ -82,8 +82,11 @@ Next (roadmap revised 2026-11-14):
    Morning (cold, fast) vs afternoon (stop-and-go) trips differ systematically.
    Some trips started already warm; owner will now start recording at engine start
    (needed for any warm-up-time metric: skip trips whose first coolant reading is warm).
-   Open decisions: add `warm_highway` window vs widen cruise to 130 km/h (leaning highway
-   window); minimum samples per window for a trip to count toward a baseline.
+   Decided 2026-11-28: added `warm_highway` (steady >110-180 km/h), SUMMARY_VERSION=2; real
+   drives get 114-752 highway STFT samples/trip. Trips carry `summary_version`; older versions are
+   re-summarized, `infra/reprocess.sh mazda6` re-triggers ingest (ADR 0003 update).
+   Min samples per window: decide in baseline code (start at 30; summaries store `count`).
+   Baseline code must filter summaries by `summary_version` and committed TRIP items.
 5. Bedrock report Lambda + EventBridge + SNS; upload API; read API with caching.
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
 7. A30M ingest mapping.
