@@ -54,6 +54,8 @@ Keep the CDK venv out of home: `python3 -m venv /tmp/cdkvenv && source /tmp/cdkv
 pip install --no-cache-dir -r ~/DriveWise/infra/requirements.txt` (redo after CloudShell restarts).
 If out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* infra/cdk.out`.
 CloudShell's CLI region = the console's region; the stack is in us-west-2 (smoke_test.sh pins it).
+CloudShell home dirs are per region: the repo clone + Node/CDK live in the **us-east-1** CloudShell.
+Open CloudShell from us-east-1; switch the console to Oregon only to view the stack's resources.
 
 ## Status
 Done: repo, parsers, aggregation, CDK scaffold deployed, ingest handler and trip summaries
@@ -71,8 +73,17 @@ Next (roadmap revised 2026-11-14):
    Verified in CloudShell: `./smoke_test.sh` passed; `./smoke_test.sh --dlq` passed, broken CSV
    reached the DLQ after ~18 min.
 4. Baseline/detect Lambdas (median/MAD, at least 5 trips, slope for drift), tested on synthetic
-   drift data. First check on the real drives in `sample-data/private/` how many samples per trip
-   survive the `warm_idle`/`warm_cruise` filters at 0.35-0.7 Hz.
+   drift data. Owner writes the logic.
+   Status 2026-11-28: 17 real drives (50-116 min) uploaded via `infra/upload_drives.sh` as
+   vehicle_id=mazda6; all 17 ingested. Sample-count check (fuel trims, per trip):
+   warm_cruise 135-550 (solid, use as primary window); warm_idle 0-195, 7/17 trips <= 21
+   (morning freeway commutes barely idle -> needs a min-count per window, e.g. >= 30);
+   25-53% of warm morning driving is > 110 km/h and falls outside cruise (60-110).
+   Morning (cold, fast) vs afternoon (stop-and-go) trips differ systematically.
+   Some trips started already warm; owner will now start recording at engine start
+   (needed for any warm-up-time metric: skip trips whose first coolant reading is warm).
+   Open decisions: add `warm_highway` window vs widen cruise to 130 km/h (leaning highway
+   window); minimum samples per window for a trip to count toward a baseline.
 5. Bedrock report Lambda + EventBridge + SNS; upload API; read API with caching.
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
 7. A30M ingest mapping.

@@ -18,6 +18,10 @@ TABLE=$(aws cloudformation describe-stacks --stack-name DriveWiseStack \
 
 uploaded=0
 for f in "$@"; do
+  if [ ! -f "$f" ]; then
+    echo "no such file: $f (if this is a pattern like *.csv, nothing matched; check the folder with ls -R)"
+    continue
+  fi
   name=$(basename "$f")
   if [[ ! $name =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})[_\ ]([0-9]{2}-[0-9]{2}-[0-9]{2})\.csv$ ]]; then
     echo "skip (name is not YYYY-MM-DD_HH-MM-SS.csv): $name"; continue
