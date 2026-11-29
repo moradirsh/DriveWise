@@ -48,13 +48,17 @@ Caching belongs on a future read API. Athena was deliberately skipped.
 
 ## Deploying
 Deploys run from AWS CloudShell (Node 22, `cdk deploy`); `cdk destroy` when done experimenting.
-CloudShell home is about 1 GB, so install Node with `nvm install 22 -b` (binary only).
+CloudShell's built-in Node 20 and `cdk` are too old (CLI must be >= 2.1149). One-time setup: install nvm
+(github.com/nvm-sh/nvm install script), `nvm install 22 -b && nvm alias default 22 && npm install -g aws-cdk`
+(binary only; home is about 1 GB). A fresh CloudShell home is mode 0777, which jsii refuses:
+`chmod go-w ~` (also appended to ~/.bashrc). Order matters: open a new tab (nvm's Node 22 loads first),
+then activate the venv; if `node --version` says v20, `deactivate; nvm use 22; hash -r` and re-activate.
 Keep the CDK venv out of home: `python3 -m venv /tmp/cdkvenv && source /tmp/cdkvenv/bin/activate &&
 pip install --no-cache-dir -r ~/DriveWise/infra/requirements.txt` (redo after CloudShell restarts).
 If out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* infra/cdk.out`.
 CloudShell's CLI region = the console's region; the stack is in us-west-2 (smoke_test.sh pins it).
-CloudShell home dirs are per region: the repo clone + Node/CDK live in the **us-east-1** CloudShell.
-Open CloudShell from us-east-1; switch the console to Oregon only to view the stack's resources.
+CloudShell home dirs are per region. Since 2026-11-28 the repo clone + Node/CDK live in the
+**us-west-2** CloudShell, next to the stack (the old us-east-1 home is unused).
 
 ## Status
 Done: repo, parsers, aggregation, CDK scaffold deployed, ingest handler and trip summaries
