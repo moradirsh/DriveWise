@@ -4,11 +4,14 @@
 Phase 1: bucket, table, ingest Lambda. Phase 2 (step 3): SQS queue + DLQ in front
 of the Lambda so files that keep failing are kept and alarmed on, not lost.
 Step 4: a baseline Lambda runs nightly and writes BASE# results (ADR 0005).
+Step 5: the baseline announces itself on EventBridge; a report Lambda has
+Claude (Bedrock) explain new flags and emails them via SNS (ADR 0006).
 See docs/decisions/0001 (S3 + DynamoDB), 0003 (key design), 0004 (queue + DLQ).
 Everything here is pay-per-use; nothing bills by the hour while idle.
 
-Optional: `cdk deploy -c alert_email=you@example.com` emails DLQ alarms
-(confirm the subscription email AWS sends). Kept out of the repo on purpose.
+Optional: `cdk deploy -c alert_email=you@example.com` emails failure alarms and
+health reports (confirm each subscription email AWS sends); `-c report_email=...`
+sends reports to a different address. Kept out of the repo on purpose.
 """
 import shutil
 import subprocess
@@ -44,6 +47,9 @@ from constructs import Construct
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INGEST_SRC = REPO_ROOT / "lambdas" / "ingest"
 BASELINE_SRC = REPO_ROOT / "lambdas" / "baseline"
+REPORT_SRC = REPO_ROOT / "lambdas" / "report"
+REPORT_PREFIX = "reports/"
+BEDROCK_MODEL = "anthropic.claude-opus-5-5"
 
 LAMBDA_PYTHON = "3.13"
 RAW_PREFIX = "raw/"
@@ -246,12 +252,73 @@ class InfraStack(Stack):
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
 
+        # --- Step 5: report Lambda (ADR 0006) ---
+        # Health reports get their own topic, separate from "something broke" alarms.
+        reports_topic = sns.Topic(self, "ReportsTopic")
+        report_logs = logs.LogGroup(
+            self, "ReportLogs",
+            retention=logs.RetentionDays.TWO_WEEKS,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        report_fn = lambda_.Function(
+            self, "ReportFn",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="handler.handler",
+            code=_python_code(REPORT_SRC),
+            memory_size=512,
+            timeout=Duration.seconds(300),  # a model call can take a minute; SDK retries twice
+            environment={
+                "TABLE_NAME": table.table_name,
+                "REPORT_BUCKET": raw_bucket.bucket_name,
+                "REPORT_TOPIC_ARN": reports_topic.topic_arn,
+                "MODEL_ID": BEDROCK_MODEL,
+                "BEDROCK_REGION": self.region,
+            },
+            log_group=report_logs,
+        )
+        # Reads BASE# results (Query), reads/writes its REPORT#state item.
+        table.grant(report_fn, "dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem")
+        raw_bucket.grant_put(report_fn, f"{REPORT_PREFIX}*")  # can write reports/, can't touch raw/
+        reports_topic.grant_publish(report_fn)
+        # Claude on Bedrock (bedrock-mantle endpoint, SigV4). AWS does not yet
+        # document a resource ARN format for this action, so it can't be
+        # scoped tighter than "*" (ADR 0006). It only allows model inference.
+        report_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["bedrock-mantle:CreateInference"],
+            resources=["*"],
+        ))
+
+        # Baseline -> EventBridge (default bus) -> report.
+        baseline_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["events:PutEvents"],
+            resources=[f"arn:aws:events:{self.region}:{self.account}:event-bus/default"],
+        ))
+        events.Rule(
+            self, "ReportOnBaseline",
+            event_pattern=events.EventPattern(source=["drivewise.baseline"],
+                                              detail_type=["BaselineCompleted"]),
+            targets=[targets.LambdaFunction(report_fn, retry_attempts=2)],
+        )
+        report_alarm = cloudwatch.Alarm(
+            self, "ReportErrors",
+            alarm_description="The report Lambda failed (no report was sent)",
+            metric=report_fn.metric_errors(period=Duration.hours(1), statistic="Sum"),
+            threshold=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            evaluation_periods=1,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+
         alert_email = self.node.try_get_context("alert_email")
         if alert_email:
             topic = sns.Topic(self, "AlertsTopic")
             topic.add_subscription(subs.EmailSubscription(alert_email))
-            for alarm in (dlq_alarm, baseline_alarm):
+            for alarm in (dlq_alarm, baseline_alarm, report_alarm):
                 alarm.add_alarm_action(cw_actions.SnsAction(topic))
+        report_email = self.node.try_get_context("report_email") or alert_email
+        if report_email:
+            reports_topic.add_subscription(subs.EmailSubscription(report_email))
 
         CfnOutput(self, "RawBucketName", value=raw_bucket.bucket_name)
         CfnOutput(self, "TableName", value=table.table_name)
@@ -261,3 +328,5 @@ class InfraStack(Stack):
         CfnOutput(self, "IngestDLQUrl", value=dlq.queue_url)
         CfnOutput(self, "BaselineFunctionName", value=baseline_fn.function_name)
         CfnOutput(self, "BaselineLogGroupName", value=baseline_logs.log_group_name)
+        CfnOutput(self, "ReportFunctionName", value=report_fn.function_name)
+        CfnOutput(self, "ReportLogGroupName", value=report_logs.log_group_name)

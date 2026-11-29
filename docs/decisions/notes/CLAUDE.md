@@ -98,6 +98,13 @@ Next (roadmap revised 2026-11-14):
    Deployed 2026-11-28.
    Min samples per window: decide in baseline code (start at 30; summaries store `count`).
    Baseline code must filter summaries by `summary_version` and committed TRIP items.
-5. Bedrock report Lambda + EventBridge + SNS; upload API; read API with caching.
+5. Bedrock report Lambda + EventBridge + SNS (ADR 0006). Written 2026-11-28, not deployed yet:
+   baseline PutEvents "BaselineCompleted" -> rule -> ReportFn -> Claude Opus 5.5 on Bedrock
+   (`anthropic.claude-opus-5-5`, AnthropicBedrockMantle, us-west-2; refusal fallback Opus 4.8) ->
+   S3 `reports/` + SNS ReportsTopic. Reports only new flags + Sunday digest; severity from rules;
+   output schema + validate() so Claude can't add/drop findings; falls back to raw flags on failure.
+   Owner confirmed Opus 5.5 access in the Bedrock console (cross-region). IAM CreateInference is
+   Resource "*" (no documented ARN format). Test end to end: `infra/run_report.sh mazda6 --claude`.
+   Upload API and read API with caching: postponed (no second reader yet; scripts suffice).
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
 7. A30M ingest mapping.

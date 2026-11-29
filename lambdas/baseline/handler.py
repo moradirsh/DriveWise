@@ -13,6 +13,8 @@ Per vehicle:
   3. Query GSI1 once per monitored parameter for its SUM items (ADR 0003, pattern 3).
   4. Run baseline.evaluate_vehicle() and write one item per metric:
      PK = VEH#<id>, SK = BASE#<param>#<window>. Each run overwrites the last.
+  5. Send a "BaselineCompleted" event to EventBridge; the report Lambda
+     listens for it and decides whether a report is worth sending (ADR 0006).
 """
 import json
 import os
@@ -79,12 +81,13 @@ def run_vehicle(vehicle_id, table, now=None):
                                 ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
 
     results = bl.evaluate_vehicle(trips, summaries, version)
+    why = {m.name: m.why for m in bl.MONITORED}
     computed_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
         for r in results:
             bw.put_item(Item=to_ddb({
                 "PK": pk, "SK": f"BASE#{r['param']}#{r['window']}",
-                **r,
+                **r, "why": why.get(r["metric"], ""),
                 "summary_version": version, "rules_version": bl.RULES_VERSION,
                 "computed_at": computed_at,
             }))
@@ -98,11 +101,25 @@ def run_vehicle(vehicle_id, table, now=None):
     }
 
 
-def handler(event, context=None, s3=None, table=None):
-    if s3 is None or table is None:
+EVENT_SOURCE = "drivewise.baseline"
+
+
+def _announce(events, summaries):
+    """One BaselineCompleted event per vehicle that has trips."""
+    entries = [{"Source": EVENT_SOURCE, "DetailType": "BaselineCompleted",
+                "Detail": json.dumps(s)} for s in summaries if s.get("trips")]
+    for i in range(0, len(entries), 10):  # PutEvents takes at most 10 entries
+        resp = events.put_events(Entries=entries[i:i + 10])
+        if resp.get("FailedEntryCount"):
+            raise RuntimeError(f"EventBridge rejected entries: {resp['Entries']}")
+
+
+def handler(event, context=None, s3=None, table=None, events=None):
+    if s3 is None or table is None or events is None:
         import boto3
         s3 = s3 or boto3.client("s3")
         table = table or boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+        events = events or boto3.client("events")
 
     vehicles = (event or {}).get("vehicle_ids") or list_vehicles(s3, os.environ["RAW_BUCKET"])
     out = []
@@ -110,4 +127,5 @@ def handler(event, context=None, s3=None, table=None):
         summary = run_vehicle(v, table)
         print(json.dumps(summary))  # one log line per vehicle; flagged ones are easy to grep
         out.append(summary)
+    _announce(events, out)
     return {"vehicles": out}

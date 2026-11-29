@@ -1,0 +1,85 @@
+# 0006: Health reports written by Claude on Bedrock
+
+Status: accepted (not yet verified against a live flag)
+
+## Context
+The baseline rules (ADR 0005) produce structured flags such as
+`ltft_b1_pct@warm_cruise: shift, +3.9 vs normal`. The owner is not a
+mechanic, so the flags need to be turned into a short explanation with
+likely causes and a sensible first check. Requirements:
+- Rules detect, AI explains. The model must not add, remove or re-rate
+  findings.
+- No "all ok" email every night, or the emails stop being read.
+- A model outage or refusal must never hide a real flag.
+- Costs stay near zero, and the report is triggered by the pipeline, not
+  run by hand.
+
+## Decision
+`lambdas/report/` (`report.py` holds the pure logic, `handler.py` the
+Lambda), wired as:
+
+```
+BaselineFn (nightly) --PutEvents "BaselineCompleted"--> EventBridge rule --> ReportFn
+ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-mantle endpoint, us-west-2)
+         --> S3 reports/vehicle_id=<id>/<day>_<alert|digest>.json
+         --> SNS ReportsTopic (email)
+```
+
+1. **When.** A report goes out when a flag appears that wasn't there on the
+   previous run, and every Sunday as a digest. The previous run's flags are
+   stored in `REPORT#state`. A flag that persists night after night is
+   reported once. If it clears and later comes back, it is reported again.
+2. **Severity is decided by code, not by the model.** `out_of_range` means
+   "get it checked", `shift` or `trend` means "keep an eye on", and
+   `unusual_trip` is "info". It goes in the subject line.
+3. **What Claude sees.** Only the rule results: each metric's description,
+   normal value, threshold, recent values and flags. It never sees raw
+   readings or S3 keys. When nothing is flagged, Claude is not called; the
+   digest says "all normal" for free.
+4. **Constrained output.** The answer must be JSON matching a schema:
+   headline, a list of findings (metric, explanation, likely causes, next
+   check), and data notes. `validate()` then keeps only findings for
+   metrics that were actually flagged, at most one each, and fills in a
+   rule-based finding for any flagged metric Claude skipped.
+5. **Failure handling.** If Opus 5.5 declines, the SDK's
+   `BetaRefusalFallbackMiddleware` retries on Opus 4.8. Bedrock has no
+   server-side `fallbacks`. If that also fails (an API error, a refusal,
+   output that isn't JSON), the email still goes out with the raw rule
+   results, and `written_by: "rules"` is recorded. The Lambda only errors
+   (raising `ReportErrors`) if S3, SNS or DynamoDB fail.
+6. **Model and endpoint.** Claude Opus 5.5 (`anthropic.claude-opus-5-5`)
+   through `AnthropicBedrockMantle(aws_region="us-west-2")`, with
+   `effort: medium`. Authentication is the Lambda role (SigV4), so there is
+   no API key to store.
+
+## Why
+- **Bedrock rather than the Anthropic API directly:** IAM roles instead of
+  a secret, AWS billing, and everything stays in one account. That fits a
+  cloud portfolio project.
+- **EventBridge between baseline and report rather than a direct invoke:**
+  the baseline doesn't need to know a report exists, and another consumer
+  (for example a dashboard updater) can subscribe later without changing
+  it. It also gives retries for free.
+- **Structured output plus validation:** the schema makes the output
+  machine-checkable, so "Claude only explains the given flags" is enforced
+  by code, not just requested in the prompt.
+- **Opus rather than a smaller model:** reports are rare (new flags plus
+  one digest a week), so the quality difference costs cents a month. Each
+  report is about 3K tokens in and 1K out.
+
+## Tradeoffs and open questions
+- **IAM is not fully least-privilege.** `bedrock-mantle:CreateInference`
+  has `Resource: "*"`, because AWS doesn't document a resource ARN format
+  for that action yet. It only allows model inference, which is billed
+  per use. Tighten it when AWS documents the ARNs.
+- **Regional endpoint.** The client targets us-west-2. Per Anthropic's
+  Bedrock docs, regional endpoints cost about 10% more than global routing.
+  At this volume that is under a cent.
+- **Not verified on a real flag yet.** The real car has no flags.
+  `infra/run_report.sh <id> --claude` forces a Claude call to check access
+  end to end.
+- **The schema uses `description` fields.** If Bedrock rejects any part of
+  the schema, the fallback email still goes out. The logs say why.
+- **Duplicate email.** If SNS succeeds but the `REPORT#state` write fails,
+  the EventBridge retry sends the email a second time. That's acceptable.
+- The emails are plain text. HTML and a read API come later, if at all.

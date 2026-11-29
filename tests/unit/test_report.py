@@ -1,0 +1,190 @@
+# Tests the report step with a fake Claude: when it reports, how serious it says things are, and that Claude can't add or drop findings.
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import anthropic
+import httpx2
+import pytest
+
+from lambdas.report import handler as h
+from lambdas.report import report as rp
+
+MONDAY = datetime(2026, 11, 30, 11, tzinfo=timezone.utc)
+SUNDAY = datetime(2026, 11, 29, 11, tzinfo=timezone.utc)
+
+
+def result(metric, flags=(), status=None):
+    return {"PK": "VEH#car", "SK": f"BASE#{metric.replace('@', '#')}", "metric": metric,
+            "status": status or ("flagged" if flags else "ok"), "n_trips": 20,
+            "why": "Long-term fuel trim ...", "latest": {"value": 9.4},
+            "baseline": {"median": 5.5, "threshold": 3.0}, "recent_median": 9.0,
+            "flags": [{"type": t, "value": 9.0, "baseline": 5.5} for t in flags]}
+
+
+OK = [result("ltft_b1_pct@warm_cruise"), result("coolant_temp_c@warm_cruise")]
+SHIFT = [result("ltft_b1_pct@warm_cruise", ["shift"]), result("coolant_temp_c@warm_cruise")]
+
+
+# --- pure rules ---
+
+def test_severity_comes_from_flag_types():
+    assert rp.severity(OK) == "all_good"
+    assert rp.severity(SHIFT) == "keep_an_eye"
+    assert rp.severity([result("a", ["unusual_trip"]), result("b", ["out_of_range"])]) == "get_it_checked"
+
+
+def test_reports_new_flags_only_once():
+    sig = rp.flag_signature(SHIFT)
+    assert rp.should_report(SHIFT, [], digest=False)
+    assert not rp.should_report(SHIFT, sig, digest=False)      # same flag next night
+    assert not rp.should_report(OK, sig, digest=False)         # flag cleared: no email
+    assert rp.should_report(OK, sig, digest=True)              # but the digest still goes
+
+
+def test_validate_drops_invented_findings_and_fills_missing_ones():
+    two = [result("ltft_b1_pct@warm_cruise", ["shift"]), result("battery_soc_pct@all", ["trend"])]
+    claude_said = {"headline": "h", "data_notes": "", "findings": [
+        {"metric": "ltft_b1_pct@warm_cruise", "explanation": "e", "likely_causes": [], "next_check": "n"},
+        {"metric": "ltft_b1_pct@warm_cruise", "explanation": "dup", "likely_causes": [], "next_check": "n"},
+        {"metric": "coolant_temp_c@warm_cruise", "explanation": "not flagged!", "likely_causes": [], "next_check": "n"},
+    ]}
+    v = rp.validate(claude_said, two)
+    assert [f["metric"] for f in v["findings"]] == ["ltft_b1_pct@warm_cruise", "battery_soc_pct@all"]
+    assert v["findings"][0]["explanation"] == "e"
+    assert "trend" in v["findings"][1]["explanation"]  # rule-based stand-in
+
+
+def test_prompt_contains_only_rule_results():
+    p = rp.prompt_payload("car", SHIFT)
+    assert p["flagged_metrics"] == ["ltft_b1_pct@warm_cruise"]
+    assert {"PK", "SK"}.isdisjoint(p["metrics"][0])
+    json.dumps(p)  # serializable
+
+
+# --- handler with fakes ---
+
+class FakeTable:
+    def __init__(self, base_items, state=None):
+        self.items = {(i["PK"], i["SK"]): i for i in base_items}
+        if state is not None:
+            self.items[("VEH#car", "REPORT#state")] = {"PK": "VEH#car", "SK": "REPORT#state",
+                                                     "signature": state}
+
+    def query(self, KeyConditionExpression, ExpressionAttributeValues):
+        v = ExpressionAttributeValues
+        return {"Items": [i for k, i in sorted(self.items.items())
+                          if k[0] == v[":pk"] and k[1].startswith(v[":p"])]}
+
+    def get_item(self, Key):
+        item = self.items.get((Key["PK"], Key["SK"]))
+        return {"Item": item} if item else {}
+
+    def put_item(self, Item):
+        self.items[(Item["PK"], Item["SK"])] = Item
+
+
+class Recorder:
+    def __init__(self):
+        self.calls = []
+
+    def put_object(self, **kw):
+        self.calls.append(kw)
+
+    def publish(self, **kw):
+        self.calls.append(kw)
+
+
+class FakeClaude:
+    def __init__(self, text=None, stop="end_turn", error=None):
+        self.text, self.stop, self.error, self.requests = text, stop, error, []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kw):
+        self.requests.append(kw)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(stop_reason=self.stop, model="anthropic.claude-opus-5-5",
+                               content=[SimpleNamespace(type="thinking", thinking=""),
+                                        SimpleNamespace(type="text", text=self.text or "")])
+
+
+GOOD = json.dumps({"headline": "Fuel trim crept up.", "data_notes": "", "findings": [
+    {"metric": "ltft_b1_pct@warm_cruise", "explanation": "LTFT is +9% vs a normal +5.5%.",
+     "likely_causes": ["small vacuum leak", "dirty MAF sensor"], "next_check": "Check intake hoses."}]})
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    monkeypatch.setenv("REPORT_BUCKET", "bucket")
+    monkeypatch.setenv("REPORT_TOPIC_ARN", "arn:aws:sns:us-west-2:1:reports")
+
+
+def run(items, state=None, claude=None, now=MONDAY, event=None):
+    t, s3, sns = FakeTable(items, state), Recorder(), Recorder()
+    out = h.handler(event or {"detail": {"vehicle": "car"}}, table=t, s3=s3, sns=sns,
+                    claude=claude or FakeClaude(GOOD), now=now)
+    return out, t, s3.calls, sns.calls
+
+
+def test_new_flag_sends_claude_report():
+    claude = FakeClaude(GOOD)
+    out, t, s3, sns = run(SHIFT, state=[], claude=claude)
+    assert out["status"] == "sent" and out["level"] == "keep_an_eye"
+    assert out["written_by"] == "anthropic.claude-opus-5-5"
+    req = claude.requests[0]
+    assert req["model"] == "anthropic.claude-opus-5-5"
+    assert req["output_config"]["format"]["schema"] == rp.REPORT_SCHEMA
+    assert "keep an eye on" in sns[0]["Subject"] and "intake hoses" in sns[0]["Message"]
+    assert s3[0]["Key"] == "reports/vehicle_id=car/2026-11-30_alert.json"
+    assert t.items[("VEH#car", "REPORT#state")]["signature"] == ["ltft_b1_pct@warm_cruise:shift"]
+
+
+def test_same_flag_next_night_is_skipped_but_state_kept():
+    claude = FakeClaude(GOOD)
+    out, t, s3, sns = run(SHIFT, state=rp.flag_signature(SHIFT), claude=claude)
+    assert out["status"] == "skipped" and not s3 and not sns and not claude.requests
+
+
+def test_all_ok_digest_does_not_call_claude():
+    claude = FakeClaude(GOOD)
+    out, _, _, sns = run(OK, claude=claude, now=SUNDAY)
+    assert out["status"] == "sent" and out["level"] == "all_good" and out["written_by"] == "rules"
+    assert not claude.requests and "all normal" in sns[0]["Subject"]
+
+
+def test_refusal_still_sends_rule_based_report():
+    out, _, _, sns = run(SHIFT, state=[], claude=FakeClaude(stop="refusal"))
+    assert out["status"] == "sent" and out["written_by"] == "rules"
+    assert "shift" in sns[0]["Message"] and "unavailable" in sns[0]["Message"]
+
+
+def test_bedrock_error_still_sends_rule_based_report():
+    req = httpx2.Request("POST", "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages")
+    err = anthropic.PermissionDeniedError("denied", response=httpx2.Response(403, request=req), body=None)
+    out, _, _, sns = run(SHIFT, state=[], claude=FakeClaude(error=err))
+    assert out["written_by"] == "rules" and "403" in sns[0]["Message"]
+
+
+def test_garbage_output_still_sends_rule_based_report():
+    out, _, _, _ = run(SHIFT, state=[], claude=FakeClaude("not json"))
+    assert out["status"] == "sent" and out["written_by"] == "rules"
+
+
+def test_manual_invoke_with_force():
+    out, _, _, sns = run(SHIFT, state=rp.flag_signature(SHIFT),
+                         event={"vehicle_id": "car", "digest": False, "force": True})
+    assert out["status"] == "sent" and sns
+
+
+def test_no_baseline_yet():
+    out, *_ = run([])
+    assert out["status"] == "no_baseline"
+
+
+def test_use_claude_calls_model_even_without_flags():
+    claude = FakeClaude(json.dumps({"headline": "All normal.", "data_notes": "", "findings": []}))
+    out, _, _, sns = run(OK, claude=claude,
+                         event={"vehicle_id": "car", "force": True, "use_claude": True})
+    assert claude.requests and out["written_by"] == "anthropic.claude-opus-5-5"
+    assert sns[0]["Message"].startswith("All normal.")

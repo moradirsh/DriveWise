@@ -1,5 +1,6 @@
 # Tests the nightly baseline Lambda with a fake DynamoDB and S3: which vehicles it finds, which trips it uses, what it saves.
 from datetime import datetime, timedelta, timezone
+import json
 from decimal import Decimal
 
 from lambdas.baseline import handler as h
@@ -55,6 +56,21 @@ class FakeS3:
         return out
 
 
+class FakeEvents:
+    def __init__(self):
+        self.entries = []
+
+    def put_events(self, Entries):
+        assert len(Entries) <= 10
+        self.entries += Entries
+        return {"FailedEntryCount": 0, "Entries": []}
+
+
+def run(table, vehicles=None, s3=None, events=None):
+    event = {"vehicle_ids": vehicles} if vehicles else {}
+    return h.handler(event, s3=s3 or FakeS3([]), table=table, events=events or FakeEvents())
+
+
 T0 = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
 
 
@@ -79,7 +95,7 @@ def base(table, vehicle, metric="ltft_b1_pct#warm_cruise"):
 
 def test_writes_one_base_item_per_monitored_metric():
     t = FakeTable(trip_items("car", 10))
-    out = h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    out = run(t, ["car"])
     bases = [k for k in t.items if k[1].startswith("BASE#")]
     assert len(bases) == len(h.bl.MONITORED)
     item = base(t, "car")
@@ -91,13 +107,13 @@ def test_writes_one_base_item_per_monitored_metric():
 
 def test_pages_through_query_results():
     t = FakeTable(trip_items("car", 30), page_size=7)
-    h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    run(t, ["car"])
     assert base(t, "car")["n_trips"] == 30
 
 
 def test_shift_is_reported_and_saved():
     t = FakeTable(trip_items("car", 10) + trip_items("car", 3, ltft=10.0, first=10))
-    out = h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    out = run(t, ["car"])
     assert out["vehicles"][0]["flagged"] == [
         {"metric": "ltft_b1_pct@warm_cruise", "flags": ["unusual_trip", "shift"]}]
     assert base(t, "car")["status"] == "flagged"
@@ -106,21 +122,21 @@ def test_shift_is_reported_and_saved():
 def test_uses_newest_summary_version_only():
     # 8 trips still on v1 (mid-reprocess), 6 already on v2
     t = FakeTable(trip_items("car", 8, version=1) + trip_items("car", 6, version=2, first=8))
-    out = h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    out = run(t, ["car"])
     v = out["vehicles"][0]
     assert v["summary_version"] == 2 and v["trips_skipped_old_version"] == 8
     assert base(t, "car")["n_trips"] == 6
 
 
 def test_vehicle_without_trips():
-    out = h.handler({"vehicle_ids": ["ghost"]}, s3=FakeS3([]), table=FakeTable([]))
+    out = run(FakeTable([]), ["ghost"])
     assert out["vehicles"] == [{"vehicle": "ghost", "trips": 0, "status": "no_trips"}]
 
 
 def test_vehicles_come_from_s3_folders(monkeypatch):
     monkeypatch.setenv("RAW_BUCKET", "bucket")
     t = FakeTable(trip_items("a", 2) + trip_items("b", 2))
-    out = h.handler({}, s3=FakeS3(["a", "b"]), table=t)
+    out = run(t, s3=FakeS3(["a", "b"]))
     assert [v["vehicle"] for v in out["vehicles"]] == ["a", "b"]
     assert ("VEH#a", "BASE#ltft_b1_pct#warm_cruise") in t.items
     assert ("VEH#b", "BASE#ltft_b1_pct#warm_cruise") in t.items
@@ -128,7 +144,23 @@ def test_vehicles_come_from_s3_folders(monkeypatch):
 
 def test_rerun_overwrites_instead_of_adding():
     t = FakeTable(trip_items("car", 10))
-    h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    run(t, ["car"])
     n = len(t.items)
-    h.handler({"vehicle_ids": ["car"]}, s3=FakeS3([]), table=t)
+    run(t, ["car"])
     assert len(t.items) == n
+
+
+def test_saves_metric_description_for_the_report():
+    t = FakeTable(trip_items("car", 10))
+    run(t, ["car"])
+    assert "fuel trim" in base(t, "car")["why"].lower()
+
+
+def test_announces_one_event_per_vehicle_with_trips():
+    ev = FakeEvents()
+    t = FakeTable(trip_items("car", 10))
+    run(t, ["car", "ghost"], events=ev)
+    assert len(ev.entries) == 1
+    e = ev.entries[0]
+    assert e["Source"] == "drivewise.baseline" and e["DetailType"] == "BaselineCompleted"
+    assert json.loads(e["Detail"])["vehicle"] == "car"

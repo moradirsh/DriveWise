@@ -9,6 +9,8 @@ upload CSV -> S3 RawBucket (raw/*.csv) -> IngestQueue -> IngestFn -> DynamoDB Ta
                                               └─ 3 failures -> IngestDLQ -> alarm (optional email)
 
 nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes BASE#<param>#<window>
+                  BaselineFn -> EventBridge "BaselineCompleted" -> ReportFn -> Claude (Bedrock)
+                                                                   -> S3 reports/ + ReportsTopic email
 ```
 
 | Resource | Notes |
@@ -22,6 +24,8 @@ nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes B
 | `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
 | `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
 | `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
+| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via Bedrock (`bedrock-mantle:CreateInference`). Writes only `reports/` in S3. Alarm `ReportErrors`. |
+| `ReportsTopic` | SNS topic for health reports (email via `-c alert_email=` or `-c report_email=`). |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and
 targets Linux arm64 wheels, so it gives the same result from Windows or
@@ -39,9 +43,11 @@ cdk deploy                               # or: cdk deploy -c alert_email=you@exa
 ./smoke_test.sh     # upload the sample twice; expect 1 trip, then "duplicate"
 ./smoke_test.sh --dlq   # also: a broken CSV must reach the DLQ (~20 min)
 ./run_baseline.sh mazda6   # run the baseline now and show the saved results
+./run_report.sh mazda6 --claude   # send a report now; --claude forces a Bedrock call
 ```
 
-With `alert_email`, AWS sends a confirmation email; click it or alarms won't
+Bedrock: Claude Opus 5.5 must be enabled for the account (Bedrock console, us-west-2).
+With `alert_email` (or `report_email`), AWS sends a confirmation email; click it or alarms won't
 be delivered. Replay dead-lettered files after a fix with "Start DLQ redrive"
 in the SQS console.
 

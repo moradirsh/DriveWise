@@ -146,8 +146,9 @@ def test_alarm_when_dlq_not_empty(template):
     })
 
 
-def test_no_email_topic_unless_alert_email_given(template):
-    template.resource_count_is("AWS::SNS::Topic", 0)
+def test_no_email_subscriptions_unless_email_given(template):
+    template.resource_count_is("AWS::SNS::Subscription", 0)
+    template.resource_count_is("AWS::SNS::Topic", 1)  # ReportsTopic only
 
 
 def test_alert_email_wires_alarm_to_sns():
@@ -156,7 +157,9 @@ def test_alert_email_wires_alarm_to_sns():
                             env=cdk.Environment(account="123456789012", region="us-west-2")))
     t.has_resource_properties("AWS::SNS::Subscription", {"Protocol": "email", "Endpoint": "a@example.com"})
     alarms = t.find_resources("AWS::CloudWatch::Alarm").values()
-    assert len(alarms) == 2 and all(a["Properties"].get("AlarmActions") for a in alarms)
+    assert len(alarms) == 3 and all(a["Properties"].get("AlarmActions") for a in alarms)
+    # the same address also gets the health reports
+    assert len(t.find_resources("AWS::SNS::Subscription")) == 2
 
 
 def _policy_statements(template, prefix):
@@ -235,3 +238,51 @@ def test_alarm_when_baseline_fails(template):
         "MetricName": "Errors", "Namespace": "AWS/Lambda", "Threshold": 1,
         "TreatMissingData": "notBreaching",
     })
+
+
+# --- Step 5: report Lambda ---
+
+def test_report_lambda_config(template):
+    p = _fn(template, "ReportFn")["Properties"]
+    assert p["Runtime"] == "python3.13" and p["Architectures"] == ["arm64"]
+    env = p["Environment"]["Variables"]
+    assert env["MODEL_ID"] == "anthropic.claude-opus-5-5" and env["BEDROCK_REGION"] == "us-west-2"
+    assert {"TABLE_NAME", "REPORT_BUCKET", "REPORT_TOPIC_ARN"} <= set(env)
+
+
+def test_report_runs_on_baseline_event(template):
+    template.has_resource_properties("AWS::Events::Rule", {
+        "EventPattern": {"source": ["drivewise.baseline"], "detail-type": ["BaselineCompleted"]},
+        "Targets": [Match.object_like({"RetryPolicy": {"MaximumRetryAttempts": 2}})],
+    })
+
+
+def test_baseline_may_only_put_events_on_default_bus(template):
+    sts = [st for st in _policy_statements(template, "BaselineFn") if "events:PutEvents" in _actions(st)]
+    assert len(sts) == 1 and "event-bus/default" in str(sts[0]["Resource"])
+
+
+def test_report_permissions_are_narrow(template):
+    sts = _policy_statements(template, "ReportFn")
+    actions = {a for st in sts for a in _actions(st)}
+    ddb = {a for a in actions if a.startswith("dynamodb:")}
+    assert ddb == {"dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem"}
+    s3_sts = [st for st in sts if any(a.startswith("s3:") for a in _actions(st))]
+    assert all("/reports/*" in str(st["Resource"]) for st in s3_sts)
+    assert not any(a.startswith("s3:Get") or a.startswith("s3:Delete") for a in actions)
+    assert "sns:Publish" in actions
+    bedrock = [st for st in sts if any(a.startswith("bedrock") for a in _actions(st))]
+    assert [_actions(st) for st in bedrock] == [["bedrock-mantle:CreateInference"]]
+
+
+def test_report_email_can_differ_from_alert_email():
+    app = cdk.App(context={"aws:cdk:bundling-stacks": [], "report_email": "r@example.com"})
+    t = Template.from_stack(InfraStack(app, "ReportStack",
+                            env=cdk.Environment(account="123456789012", region="us-west-2")))
+    t.has_resource_properties("AWS::SNS::Subscription", {"Protocol": "email", "Endpoint": "r@example.com"})
+    t.resource_count_is("AWS::SNS::Subscription", 1)
+
+
+def test_alarm_when_report_fails(template):
+    alarms = template.find_resources("AWS::CloudWatch::Alarm")
+    assert any("ReportErrors" in name for name in alarms)
