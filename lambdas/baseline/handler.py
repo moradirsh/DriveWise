@@ -1,0 +1,113 @@
+# The nightly Lambda: for each car, loads its trips from DynamoDB, runs the baseline rules, and saves one result per metric.
+"""Baseline Lambda. Runs on a schedule (EventBridge) or by hand.
+
+Event (optional): {"vehicle_ids": ["mazda6"]}. Without it, every vehicle that
+has a folder under raw/ in S3 is processed (vehicle_id=<id>/ prefixes), so
+no table scan is needed.
+
+Per vehicle:
+  1. Query the TRIP items (PK = VEH#<id>, SK begins_with TRIP#).
+  2. Use the newest summary_version among them. Trips still at an older
+     version (for example, during a reprocess) are left out until they are
+     re-summarized, so a baseline never mixes two summary definitions.
+  3. Query GSI1 once per monitored parameter for its SUM items (ADR 0003, pattern 3).
+  4. Run baseline.evaluate_vehicle() and write one item per metric:
+     PK = VEH#<id>, SK = BASE#<param>#<window>. Each run overwrites the last.
+"""
+import json
+import os
+from collections import Counter
+from datetime import datetime, timezone
+from decimal import Decimal
+
+try:
+    import baseline as bl
+except ImportError:  # running from repo root (tests)
+    from lambdas.baseline import baseline as bl
+
+VEHICLE_PREFIX = "raw/vehicle_id="
+
+
+def to_ddb(x):
+    if isinstance(x, float):
+        return Decimal(str(round(x, 6)))
+    if isinstance(x, dict):
+        return {k: to_ddb(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [to_ddb(v) for v in x]
+    return x
+
+
+def _query_all(table, **kw):
+    items = []
+    while True:
+        page = table.query(**kw)
+        items += page.get("Items", [])
+        if "LastEvaluatedKey" not in page:
+            return items
+        kw["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def list_vehicles(s3, bucket):
+    vehicles, token = [], None
+    while True:
+        kw = {"Bucket": bucket, "Prefix": VEHICLE_PREFIX, "Delimiter": "/"}
+        if token:
+            kw["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kw)
+        for p in page.get("CommonPrefixes", []):
+            vehicles.append(p["Prefix"][len(VEHICLE_PREFIX):].rstrip("/"))
+        token = page.get("NextContinuationToken")
+        if not token:
+            return vehicles
+
+
+def run_vehicle(vehicle_id, table, now=None):
+    pk = f"VEH#{vehicle_id}"
+    trips = _query_all(table, KeyConditionExpression="PK = :pk AND begins_with(SK, :p)",
+                       ExpressionAttributeValues={":pk": pk, ":p": "TRIP#"})
+    if not trips:
+        return {"vehicle": vehicle_id, "trips": 0, "status": "no_trips"}
+
+    versions = Counter(int(t.get("summary_version", 1)) for t in trips)
+    version = max(versions)
+
+    summaries = []
+    for param in sorted({m.param for m in bl.MONITORED}):
+        summaries += _query_all(table, IndexName="GSI1",
+                                KeyConditionExpression="GSI1PK = :g",
+                                ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
+
+    results = bl.evaluate_vehicle(trips, summaries, version)
+    computed_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
+        for r in results:
+            bw.put_item(Item=to_ddb({
+                "PK": pk, "SK": f"BASE#{r['param']}#{r['window']}",
+                **r,
+                "summary_version": version, "rules_version": bl.RULES_VERSION,
+                "computed_at": computed_at,
+            }))
+
+    return {
+        "vehicle": vehicle_id, "trips": len(trips), "summary_version": version,
+        "trips_skipped_old_version": sum(n for v, n in versions.items() if v != version),
+        "status": dict(Counter(r["status"] for r in results)),
+        "flagged": [{"metric": r["metric"], "flags": [f["type"] for f in r["flags"]]}
+                    for r in results if r["flags"]],
+    }
+
+
+def handler(event, context=None, s3=None, table=None):
+    if s3 is None or table is None:
+        import boto3
+        s3 = s3 or boto3.client("s3")
+        table = table or boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+    vehicles = (event or {}).get("vehicle_ids") or list_vehicles(s3, os.environ["RAW_BUCKET"])
+    out = []
+    for v in vehicles:
+        summary = run_vehicle(v, table)
+        print(json.dumps(summary))  # one log line per vehicle; flagged ones are easy to grep
+        out.append(summary)
+    return {"vehicles": out}

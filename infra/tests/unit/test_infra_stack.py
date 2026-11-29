@@ -98,6 +98,12 @@ def test_s3_sends_only_raw_csv_to_the_queue(template):
     assert {(r["Name"], r["Value"]) for r in rules} == {("prefix", "raw/"), ("suffix", ".csv")}
 
 
+def _fn(template, prefix):
+    [fn] = [f for name, f in template.find_resources("AWS::Lambda::Function").items()
+            if name.startswith(prefix)]
+    return fn
+
+
 def _queues(template):
     queues = template.find_resources("AWS::SQS::Queue")
     main = [q for q in queues.values() if "RedrivePolicy" in q["Properties"]]
@@ -114,8 +120,7 @@ def test_failed_messages_go_to_dlq_after_3_tries(template):
 
 def test_visibility_timeout_is_6x_lambda_timeout(template):
     main, _ = _queues(template)
-    fn = [f for f in template.find_resources("AWS::Lambda::Function").values()
-          if f["Properties"].get("Handler") == "handler.handler"][0]
+    fn = _fn(template, "IngestFn")
     assert main["VisibilityTimeout"] >= 6 * fn["Properties"]["Timeout"]
 
 
@@ -150,14 +155,23 @@ def test_alert_email_wires_alarm_to_sns():
     t = Template.from_stack(InfraStack(app, "EmailStack",
                             env=cdk.Environment(account="123456789012", region="us-west-2")))
     t.has_resource_properties("AWS::SNS::Subscription", {"Protocol": "email", "Endpoint": "a@example.com"})
-    t.has_resource_properties("AWS::CloudWatch::Alarm", {"AlarmActions": Match.any_value()})
+    alarms = t.find_resources("AWS::CloudWatch::Alarm").values()
+    assert len(alarms) == 2 and all(a["Properties"].get("AlarmActions") for a in alarms)
+
+
+def _policy_statements(template, prefix):
+    policies = template.find_resources("AWS::IAM::Policy")
+    found = [p for name, p in policies.items() if name.startswith(prefix)]
+    assert len(found) == 1, list(policies)
+    return found[0]["Properties"]["PolicyDocument"]["Statement"]
 
 
 def _ingest_policy_statements(template):
-    policies = template.find_resources("AWS::IAM::Policy")
-    ingest = [p for name, p in policies.items() if name.startswith("IngestFn")]
-    assert len(ingest) == 1, list(policies)
-    return ingest[0]["Properties"]["PolicyDocument"]["Statement"]
+    return _policy_statements(template, "IngestFn")
+
+
+def _actions(st):
+    return st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
 
 
 def test_ingest_dynamodb_access_is_least_privilege(template):
@@ -182,3 +196,42 @@ def test_ingest_s3_read_is_scoped_to_raw_prefix(template):
     assert s3_statements
     flat = str([st["Resource"] for st in s3_statements])
     assert "/raw/*" in flat
+
+
+# --- Step 4: baseline Lambda ---
+
+def test_baseline_lambda_config(template):
+    p = _fn(template, "BaselineFn")["Properties"]
+    assert p["Handler"] == "handler.handler" and p["Runtime"] == "python3.13"
+    assert p["Architectures"] == ["arm64"] and p["Timeout"] == 120
+    assert set(p["Environment"]["Variables"]) == {"TABLE_NAME", "RAW_BUCKET"}
+
+
+def test_baseline_runs_nightly(template):
+    template.has_resource_properties("AWS::Events::Rule", {
+        "ScheduleExpression": "cron(0 11 * * ? *)",
+        "State": "ENABLED",
+        "Targets": [Match.object_like({"RetryPolicy": {"MaximumRetryAttempts": 2}})],
+    })
+
+
+def test_baseline_dynamodb_access_is_query_and_write_only(template):
+    sts = _policy_statements(template, "BaselineFn")
+    ddb = [st for st in sts if any(a.startswith("dynamodb:") for a in _actions(st))]
+    assert {a for st in ddb for a in _actions(st)} == {"dynamodb:Query", "dynamodb:BatchWriteItem"}
+    # GSI1 must be covered too, or the summary query is denied
+    assert "/index/*" in str([st["Resource"] for st in ddb])
+
+
+def test_baseline_can_only_list_raw_folders_not_read_files(template):
+    s3_sts = [st for st in _policy_statements(template, "BaselineFn")
+              if any(a.startswith("s3:") for a in _actions(st))]
+    assert [_actions(st) for st in s3_sts] == [["s3:ListBucket"]]
+    assert s3_sts[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*"]}}
+
+
+def test_alarm_when_baseline_fails(template):
+    template.has_resource_properties("AWS::CloudWatch::Alarm", {
+        "MetricName": "Errors", "Namespace": "AWS/Lambda", "Threshold": 1,
+        "TreatMissingData": "notBreaching",
+    })

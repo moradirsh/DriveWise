@@ -1,0 +1,206 @@
+# Decides what "normal" looks like for each sensor on this car, and flags when recent trips move away from it.
+"""Per-vehicle baselines and drift checks (rules detect, AI explains).
+
+Pure functions, no AWS. A Lambda feeds in the vehicle's TRIP and SUM items
+from DynamoDB and gets back one result per monitored metric, with flags the
+report step turns into plain English.
+
+One data point = one trip: the median of one parameter in one window (for
+example LTFT during warm steady cruise). The median of a whole trip is already
+very stable, so this compares trip-level behaviour, not individual samples.
+
+For each metric, the trips are split into:
+  reference = the trips before the last RECENT_TRIPS (at most REFERENCE_MAX of them)
+  recent    = the last RECENT_TRIPS trips
+
+  baseline  = median of the reference trips
+  spread    = MAD (median absolute deviation) * 1.4826, a robust estimate of
+              the standard deviation that one odd trip can't skew
+  threshold = max(K * spread, the metric's floor)
+
+Checks, each producing a flag:
+  out_of_range  latest trip is outside a fixed limit (no baseline needed;
+                catches a car that was already unhealthy when recording began)
+  unusual_trip  latest trip is more than threshold from the baseline (one bad
+                trip: noise or a one-off, worth a mention, not an alarm)
+  shift         median of the recent trips is more than threshold from the
+                baseline (at least 2 of the last 3 trips moved: a real change)
+  trend         robust (Theil-Sen) slope over the last TREND_DAYS has moved the
+                value by at least the floor over that period (slow drift)
+
+Why both shift and trend: the reference window moves (REFERENCE_MAX trips), so
+it slowly absorbs a very gradual drift and the shift check stops seeing it.
+The trend check looks at the slope over months and catches exactly that case.
+"""
+from dataclasses import dataclass
+from datetime import datetime
+from statistics import median
+
+RULES_VERSION = 1        # bump when these rules change meaning; stored on every result
+MIN_SAMPLES = 30        # a window needs >= 30 readings for its median to count (~1 min of data)
+MIN_TRIPS = 5            # reference trips needed before comparing anything to a baseline
+RECENT_TRIPS = 3         # median of 3 = at least 2 trips must agree for a shift
+REFERENCE_MAX = 30       # about 2-3 weeks of daily driving; lets the baseline follow seasons
+K = 3.0                  # how many robust standard deviations count as "different"
+MAD_TO_SIGMA = 1.4826    # MAD * 1.4826 = standard deviation, if the data were normal
+TREND_DAYS = 90          # look back this far for the slope
+TREND_MIN_TRIPS = 10
+TREND_MIN_SPAN_DAYS = 28  # a slope from under ~4 weeks of trips is mostly noise
+TREND_HORIZON_DAYS = 30   # slope is reported as "change per 30 days"
+
+
+@dataclass(frozen=True)
+class Metric:
+    param: str
+    window: str
+    floor: float             # smallest change worth reporting, in the parameter's unit
+    direction: str = "both"  # which way is bad: "both", "up" or "down"
+    low: float | None = None   # fixed limits, checked even without a baseline
+    high: float | None = None
+    why: str = ""
+
+    @property
+    def name(self):
+        return f"{self.param}@{self.window}"
+
+
+# What gets monitored, and why. Floors and limits come from looking at 17 real
+# drives (2026-11) and common OBD-II rules of thumb, not from a spec sheet.
+MONITORED = [
+    Metric("ltft_b1_pct", "warm_cruise", floor=3.0, low=-10, high=10,
+           why="Long-term fuel trim: how much the ECU corrects fuelling. Drift means "
+               "air leaks, a dirty MAF, weak fuel delivery or a failing O2 sensor. "
+               "Sensor steps are 0.78%, so changes under ~3% are not meaningful."),
+    Metric("ltft_b1_pct", "warm_highway", floor=3.0, low=-10, high=10,
+           why="Same as cruise, at higher load. Fuel-delivery problems show up here first."),
+    Metric("ltft_b1_pct", "warm_idle", floor=3.0, low=-10, high=10,
+           why="Same, at idle. Vacuum leaks matter most at idle, so idle rising "
+               "while cruise stays put points to a leak."),
+    Metric("coolant_temp_c", "warm_cruise", floor=3.0, high=105,
+           why="Warm cruise coolant is set by the thermostat (85-89 C on this car). "
+               "Lower = thermostat stuck open, higher = cooling problem."),
+    Metric("ctrl_module_v", "all", floor=0.3, low=12.6, high=15.0,
+           why="System voltage with the engine running = charging voltage. Below "
+               "~12.6 V the alternator isn't charging; above 15 V it overcharges. "
+               "Smart charging varies it by ~0.6 V between trips, so drift is coarse."),
+    Metric("battery_resistance_mohm", "all", floor=1.0, direction="up",
+           why="Battery internal resistance (car's own estimate) rises as the battery ages."),
+    Metric("battery_soc_pct", "all", floor=10.0, direction="down", low=50,
+           why="Battery state of charge; falling over weeks = battery or charging problem."),
+]
+# Not monitored: STFT medians. Short-term trim swings around 0 and its trip
+# median was exactly 0.00 in every real cruise/highway window, so it carries
+# no information at trip level. LTFT holds the learned correction.
+
+
+def trip_points(trips, summaries, metric, version):
+    """Turn DynamoDB items into [(start_iso, value)] for one metric, oldest first.
+
+    Only uses summaries that (a) belong to a committed trip (TRIP item exists,
+    ADR 0003), (b) were built by the same SUMMARY_VERSION as that trip and as
+    this code expects, and (c) have at least MIN_SAMPLES readings in the window.
+    """
+    committed = {t["trip_id"]: t["start"] for t in trips
+                 if int(t.get("summary_version", 1)) == version}
+    points = []
+    for s in summaries:
+        if s.get("parameter") != metric.param or s.get("trip_id") not in committed:
+            continue
+        if int(s.get("summary_version", 1)) != version:
+            continue
+        w = s.get("windows", {}).get(metric.window)
+        if not w or int(w["count"]) < MIN_SAMPLES:
+            continue
+        points.append((committed[s["trip_id"]], float(w["median"])))
+    return sorted(points)
+
+
+def mad(values, center=None):
+    c = median(values) if center is None else center
+    return median(abs(v - c) for v in values)
+
+
+def theil_sen_slope(xs, ys):
+    """Median of the slopes between every pair of points. Unlike a least-squares
+    fit, one wild trip barely moves it."""
+    slopes = [(ys[j] - ys[i]) / (xs[j] - xs[i])
+              for i in range(len(xs)) for j in range(i + 1, len(xs)) if xs[j] != xs[i]]
+    return median(slopes) if slopes else 0.0
+
+
+def _days(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() / 86400
+
+
+def _is_bad(metric, delta, threshold):
+    if metric.direction == "up":
+        return delta > threshold
+    if metric.direction == "down":
+        return delta < -threshold
+    return abs(delta) > threshold
+
+
+def evaluate(metric, points):
+    """Check one metric. points = [(start_iso, value)] oldest first (trip_points)."""
+    out = {"metric": metric.name, "param": metric.param, "window": metric.window,
+           "n_trips": len(points), "flags": []}
+    if not points:
+        out["status"] = "no_data"
+        return out
+
+    latest_iso, latest = points[-1]
+    out["latest"] = {"start": latest_iso, "value": latest}
+    flags = out["flags"]
+
+    if (metric.low is not None and latest < metric.low) or \
+       (metric.high is not None and latest > metric.high):
+        flags.append({"type": "out_of_range", "value": latest,
+                      "limits": [metric.low, metric.high]})
+
+    reference = points[:-RECENT_TRIPS][-REFERENCE_MAX:]
+    recent = [v for _, v in points[-RECENT_TRIPS:]]
+    if len(reference) >= MIN_TRIPS:
+        ref = [v for _, v in reference]
+        base = median(ref)
+        spread = MAD_TO_SIGMA * mad(ref, base)
+        threshold = max(K * spread, metric.floor)
+        out["baseline"] = {"median": base, "spread": spread, "threshold": threshold,
+                           "n_trips": len(ref), "from": reference[0][0], "to": reference[-1][0]}
+
+        if _is_bad(metric, latest - base, threshold):
+            flags.append({"type": "unusual_trip", "value": latest, "baseline": base,
+                          "delta": latest - base, "threshold": threshold})
+        recent_median = median(recent)
+        out["recent_median"] = recent_median
+        if _is_bad(metric, recent_median - base, threshold):
+            flags.append({"type": "shift", "value": recent_median, "baseline": base,
+                          "delta": recent_median - base, "threshold": threshold,
+                          "trips": RECENT_TRIPS})
+
+    t_latest = _days(latest_iso)
+    window = [(_days(t), v) for t, v in points if t_latest - _days(t) <= TREND_DAYS]
+    span = window[-1][0] - window[0][0]
+    if len(window) >= TREND_MIN_TRIPS and span >= TREND_MIN_SPAN_DAYS:
+        slope = theil_sen_slope([x for x, _ in window], [y for _, y in window])  # per day
+        out["trend_per_30d"] = slope * TREND_HORIZON_DAYS
+        # Flag when the trend line has moved by at least the floor over the period
+        # it covers. (Projecting 30 days instead would miss drift slower than
+        # floor-per-month, which is exactly the slow drift this is for.)
+        moved = slope * span
+        if _is_bad(metric, moved, metric.floor):
+            flags.append({"type": "trend", "change_per_30d": slope * TREND_HORIZON_DAYS,
+                          "change_over_span": moved, "floor": metric.floor,
+                          "n_trips": len(window), "span_days": span})
+
+    if flags:
+        out["status"] = "flagged"
+    elif "baseline" not in out:
+        out["status"] = "insufficient_data"  # report says "not enough data yet"
+    else:
+        out["status"] = "ok"
+    return out
+
+
+def evaluate_vehicle(trips, summaries, version, metrics=MONITORED):
+    """All monitored metrics for one vehicle. trips/summaries are raw DynamoDB items."""
+    return [evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]

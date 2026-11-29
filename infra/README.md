@@ -7,6 +7,8 @@ so it costs close to nothing when idle.
 ```
 upload CSV -> S3 RawBucket (raw/*.csv) -> IngestQueue -> IngestFn -> DynamoDB Table (+GSI1)
                                               └─ 3 failures -> IngestDLQ -> alarm (optional email)
+
+nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes BASE#<param>#<window>
 ```
 
 | Resource | Notes |
@@ -18,6 +20,8 @@ upload CSV -> S3 RawBucket (raw/*.csv) -> IngestQueue -> IngestFn -> DynamoDB Ta
 | IAM | Read `raw/*` only. DynamoDB `GetItem`, `PutItem` and `BatchWriteItem` only. |
 | `IngestQueue` | S3 events land here. Visibility timeout 360 s (6x the Lambda timeout). Lambda reads batches of 5 and reports partial failures. |
 | `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
+| `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
+| `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and
 targets Linux arm64 wheels, so it gives the same result from Windows or
@@ -34,6 +38,7 @@ cdk diff            # review what will change
 cdk deploy                               # or: cdk deploy -c alert_email=you@example.com
 ./smoke_test.sh     # upload the sample twice; expect 1 trip, then "duplicate"
 ./smoke_test.sh --dlq   # also: a broken CSV must reach the DLQ (~20 min)
+./run_baseline.sh mazda6   # run the baseline now and show the saved results
 ```
 
 With `alert_email`, AWS sends a confirmation email; click it or alarms won't

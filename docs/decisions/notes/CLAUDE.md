@@ -19,8 +19,7 @@ Caching belongs on a future read API. Athena was deliberately skipped.
 
 - S3 raw keys (Hive-style): `raw/vehicle_id=<id>/date=YYYY-MM-DD/trip.csv`. Raw CSV is never modified.
 - DynamoDB, single table, on-demand. `PK=VEH#<id>`; `SK` = `TRIP#<start_iso>#<trip_id>`,
-  `SUM#<trip_id>#<param>`, `BASE#<param>`. GSI1: `GSI1PK=VEH#<id>#PARAM#<param>`, `GSI1SK=<start_iso>`.
-  (Key design still to be written up as docs/decisions/0003.)
+  `SUM#<trip_id>#<param>`, `BASE#<param>#<window>`. GSI1: `GSI1PK=VEH#<id>#PARAM#<param>`, `GSI1SK=<start_iso>`.
 - Aggregates only in DynamoDB: per-trip, per-parameter summaries split by condition
   (`all`, `warm_idle`, `warm_cruise`). Fuel trims only mean something warm (coolant >= 80 C)
   at idle or steady cruise. Baselines need about 5 trips; before that say "not enough data yet".
@@ -85,6 +84,14 @@ Next (roadmap revised 2026-11-14):
    Decided 2026-11-28: added `warm_highway` (steady >110-180 km/h), SUMMARY_VERSION=2; real
    drives get 114-752 highway STFT samples/trip. Trips carry `summary_version`; older versions are
    re-summarized, `infra/reprocess.sh mazda6` re-triggers ingest (ADR 0003 update).
+   Deployed + verified 2026-11-28: `./reprocess.sh mazda6` -> 17/17 "resummarized", 0 failed.
+   2026-11-28: owner asked Claude to write the baseline logic (exception to the working-style rule;
+   owner reviews it and must be able to explain it). `lambdas/baseline/baseline.py` + ADR 0005:
+   per-trip window medians (count >= 30), median/MAD baseline, flags out_of_range / unusual_trip /
+   shift / trend (Theil-Sen). Real drives: all metrics ok; 0 false alarms on synthetic data.
+   Baseline Lambda (`lambdas/baseline/handler.py`) + nightly EventBridge rule (11:00 UTC) + BaselineErrors
+   alarm added to the stack; writes `BASE#<param>#<window>` items; `infra/run_baseline.sh` runs it on demand.
+   Not deployed yet.
    Min samples per window: decide in baseline code (start at 30; summaries store `count`).
    Baseline code must filter summaries by `summary_version` and committed TRIP items.
 5. Bedrock report Lambda + EventBridge + SNS; upload API; read API with caching.

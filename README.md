@@ -53,6 +53,7 @@ python -m venv .venv
 - [0002: sensor allowlist and canonical units at ingest](docs/decisions/0002-allowlist-and-canonical-units.md)
 - [0003: DynamoDB single-table key design](docs/decisions/0003-dynamodb-key-design.md)
 - [0004: SQS queue and dead-letter queue in front of ingest](docs/decisions/0004-sqs-queue-and-dlq.md)
+- [0005: Baselines and drift rules](docs/decisions/0005-baselines-and-drift-rules.md)
 
 ## What I learned
 (Filled in as I build.)

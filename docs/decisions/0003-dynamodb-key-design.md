@@ -24,7 +24,7 @@ secondary index (GSI1).
 |------|----|----|--------|--------|
 | Trip | `VEH#<id>` | `TRIP#<start_iso>#<trip_id>` | - | - |
 | Summary | `VEH#<id>` | `SUM#<trip_id>#<param>` | `VEH#<id>#PARAM#<param>` | `<start_iso>` |
-| Baseline | `VEH#<id>` | `BASE#<param>` | - | - |
+| Baseline | `VEH#<id>` | `BASE#<param>#<window>` | - | - |
 
 - `start_iso` is the trip's first reading in UTC (`2026-11-07T22:53:58Z`).
   ISO 8601 sorts correctly as a plain string.
@@ -37,7 +37,8 @@ How each access pattern is served:
 3. `Query GSI1 GSI1PK=VEH#<id>#PARAM#<param>`, optionally with
    `GSI1SK BETWEEN <from> AND <to>`. This is the query that baselines and drift
    detection depend on.
-4. `GetItem PK=VEH#<id>, SK=BASE#<param>`.
+4. `GetItem PK=VEH#<id>, SK=BASE#<param>#<window>`, or all of a vehicle's
+   baselines with `SK begins_with "BASE#"`.
 5. `GetItem` on the trip key, plus a conditional put (see Idempotency below).
 
 ### Why a single table
@@ -125,8 +126,7 @@ parameter set comes from the allowlist, but the baseline code should filter
 summaries by version.
 
 ## Open questions
-- Baseline items (`BASE#<param>`) are not written yet. Their attributes
-  (median, MAD, number of trips, computed_at) get decided with the baseline
-  Lambda.
+- (Resolved by ADR 0005.) Baseline items are keyed `BASE#<param>#<window>`,
+  because one parameter has a baseline per window.
 - Should failed ingests also clean up their partial summaries? This depends on
   the SQS + DLQ design (roadmap step 3).

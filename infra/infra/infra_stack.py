@@ -1,8 +1,9 @@
 # Defines everything DriveWise runs on in AWS: where uploads land, where trip results are stored, and the Lambda that connects them.
-"""DriveWise: S3 raw bucket -> SQS -> ingest Lambda -> DynamoDB.
+"""DriveWise: S3 raw bucket -> SQS -> ingest Lambda -> DynamoDB; nightly baseline Lambda.
 
 Phase 1: bucket, table, ingest Lambda. Phase 2 (step 3): SQS queue + DLQ in front
 of the Lambda so files that keep failing are kept and alarmed on, not lost.
+Step 4: a baseline Lambda runs nightly and writes BASE# results (ADR 0005).
 See docs/decisions/0001 (S3 + DynamoDB), 0003 (key design), 0004 (queue + DLQ).
 Everything here is pay-per-use; nothing bills by the hour while idle.
 
@@ -26,6 +27,9 @@ from aws_cdk import (
     aws_cloudwatch as cloudwatch,
     aws_cloudwatch_actions as cw_actions,
     aws_dynamodb as dynamodb,
+    aws_events as events,
+    aws_events_targets as targets,
+    aws_iam as iam,
     aws_lambda as lambda_,
     aws_lambda_event_sources as event_sources,
     aws_logs as logs,
@@ -39,6 +43,7 @@ from constructs import Construct
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INGEST_SRC = REPO_ROOT / "lambdas" / "ingest"
+BASELINE_SRC = REPO_ROOT / "lambdas" / "baseline"
 
 LAMBDA_PYTHON = "3.13"
 RAW_PREFIX = "raw/"
@@ -74,6 +79,17 @@ class _LocalPipBundler:
                 check=True,
             )
         return True
+
+
+def _python_code(src: Path) -> lambda_.Code:
+    return lambda_.Code.from_asset(
+        str(src),
+        exclude=["__pycache__", "*.pyc"],
+        bundling=BundlingOptions(
+            image=DockerImage.from_registry("unused-local-bundling-only"),
+            local=_LocalPipBundler(src),
+        ),
+    )
 
 
 class InfraStack(Stack):
@@ -133,14 +149,7 @@ class InfraStack(Stack):
             runtime=lambda_.Runtime.PYTHON_3_13,
             architecture=lambda_.Architecture.ARM_64,  # cheaper per GB-second
             handler="handler.handler",
-            code=lambda_.Code.from_asset(
-                str(INGEST_SRC),
-                exclude=["__pycache__", "*.pyc"],
-                bundling=BundlingOptions(
-                    image=DockerImage.from_registry("unused-local-bundling-only"),
-                    local=_LocalPipBundler(INGEST_SRC),
-                ),
-            ),
+            code=_python_code(INGEST_SRC),
             memory_size=512,
             timeout=Duration.seconds(60),
             environment={"TABLE_NAME": table.table_name},
@@ -194,11 +203,55 @@ class InfraStack(Stack):
             evaluation_periods=1,
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
+        # --- Step 4: nightly baseline Lambda (ADR 0005) ---
+        baseline_logs = logs.LogGroup(
+            self, "BaselineLogs",
+            retention=logs.RetentionDays.TWO_WEEKS,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        baseline_fn = lambda_.Function(
+            self, "BaselineFn",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="handler.handler",
+            code=_python_code(BASELINE_SRC),
+            memory_size=256,
+            timeout=Duration.seconds(120),
+            environment={"TABLE_NAME": table.table_name, "RAW_BUCKET": raw_bucket.bucket_name},
+            log_group=baseline_logs,
+        )
+        # Reads trips (Query on the table) and summaries (Query on GSI1),
+        # writes BASE# items. No GetItem, Scan or Delete needed.
+        table.grant(baseline_fn, "dynamodb:Query", "dynamodb:BatchWriteItem")
+        # Only lists the vehicle_id=<id>/ folder names under raw/; can't read the CSVs.
+        baseline_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:ListBucket"],
+            resources=[raw_bucket.bucket_arn],
+            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*"]}},
+        ))
+        # 11:00 UTC = 3-4 am Pacific, after the day's drives are in. EventBridge
+        # schedules are free; it retries a failed run twice on its own.
+        events.Rule(
+            self, "BaselineNightly",
+            schedule=events.Schedule.cron(minute="0", hour="11"),
+            targets=[targets.LambdaFunction(baseline_fn, retry_attempts=2)],
+        )
+        baseline_alarm = cloudwatch.Alarm(
+            self, "BaselineErrors",
+            alarm_description="The nightly baseline Lambda failed",
+            metric=baseline_fn.metric_errors(period=Duration.hours(1), statistic="Sum"),
+            threshold=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            evaluation_periods=1,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+
         alert_email = self.node.try_get_context("alert_email")
         if alert_email:
             topic = sns.Topic(self, "AlertsTopic")
             topic.add_subscription(subs.EmailSubscription(alert_email))
-            dlq_alarm.add_alarm_action(cw_actions.SnsAction(topic))
+            for alarm in (dlq_alarm, baseline_alarm):
+                alarm.add_alarm_action(cw_actions.SnsAction(topic))
 
         CfnOutput(self, "RawBucketName", value=raw_bucket.bucket_name)
         CfnOutput(self, "TableName", value=table.table_name)
@@ -206,3 +259,5 @@ class InfraStack(Stack):
         CfnOutput(self, "IngestLogGroupName", value=ingest_logs.log_group_name)
         CfnOutput(self, "IngestQueueUrl", value=queue.queue_url)
         CfnOutput(self, "IngestDLQUrl", value=dlq.queue_url)
+        CfnOutput(self, "BaselineFunctionName", value=baseline_fn.function_name)
+        CfnOutput(self, "BaselineLogGroupName", value=baseline_logs.log_group_name)
