@@ -91,7 +91,7 @@ Next (roadmap revised 2026-11-14):
    shift / trend (Theil-Sen). Real drives: all metrics ok; 0 false alarms on synthetic data.
    Baseline Lambda (`lambdas/baseline/handler.py`) + nightly EventBridge rule (11:00 UTC) + BaselineErrors
    alarm added to the stack; writes `BASE#<param>#<window>` items; `infra/run_baseline.sh` runs it on demand.
-   Not deployed yet.
+   Deployed 2026-11-28.
    Min samples per window: decide in baseline code (start at 30; summaries store `count`).
    Baseline code must filter summaries by `summary_version` and committed TRIP items.
 5. Bedrock report Lambda + EventBridge + SNS; upload API; read API with caching.
