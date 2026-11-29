@@ -65,10 +65,11 @@ Next (roadmap revised 2026-11-14):
 2. (done 2026-11-28) Phase 1 CDK stack deployed (S3 raw bucket, DynamoDB + GSI1, ingest Lambda,
    S3 trigger on raw/*.csv, least-privilege IAM, 14-day logs). `infra/smoke_test.sh` passed in
    CloudShell: sample CSV -> 1 TRIP + 25 SUM items; second upload skipped as duplicate.
-3. (code done 2026-11-28, ADR 0004; NOT yet deployed) SQS + DLQ between S3 and ingest:
+3. (done 2026-11-28, ADR 0004) SQS + DLQ between S3 and ingest deployed:
    S3 -> IngestQueue (vis 360 s) -> IngestFn (batch 5, batchItemFailures) -> after 3 receives
    IngestDLQ (14 d) -> alarm, optional email via `cdk deploy -c alert_email=...`.
-   Verify: `./smoke_test.sh` then `./smoke_test.sh --dlq` (~20 min) in CloudShell.
+   Verified in CloudShell: `./smoke_test.sh` passed; `./smoke_test.sh --dlq` passed, broken CSV
+   reached the DLQ after ~18 min.
 4. Baseline/detect Lambdas (median/MAD, at least 5 trips, slope for drift), tested on synthetic
    drift data. First check on the real drives in `sample-data/private/` how many samples per trip
    survive the `warm_idle`/`warm_cruise` filters at 0.35-0.7 Hz.
