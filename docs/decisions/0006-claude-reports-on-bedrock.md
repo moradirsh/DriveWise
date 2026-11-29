@@ -20,7 +20,7 @@ Lambda), wired as:
 
 ```
 BaselineFn (nightly) --PutEvents "BaselineCompleted"--> EventBridge rule --> ReportFn
-ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-mantle endpoint, us-west-2)
+ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-runtime, US cross-region inference profile)
          --> S3 reports/vehicle_id=<id>/<day>_<alert|digest>.json
          --> SNS ReportsTopic (email)
 ```
@@ -42,15 +42,25 @@ ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-mantle endpoint, us-west-2)
    metrics that were actually flagged, at most one each, and fills in a
    rule-based finding for any flagged metric Claude skipped.
 5. **Failure handling.** If Opus 5.5 declines, the SDK's
-   `BetaRefusalFallbackMiddleware` retries on Opus 4.8. Bedrock has no
-   server-side `fallbacks`. If that also fails (an API error, a refusal,
+   `BetaRefusalFallbackMiddleware` retries on Opus 4.8
+   (`us.anthropic.claude-opus-4-8`). Bedrock has no server-side
+   `fallbacks`. If that also fails (an API error, a refusal,
    output that isn't JSON), the email still goes out with the raw rule
    results, and `written_by: "rules"` is recorded. The Lambda only errors
    (raising `ReportErrors`) if S3, SNS or DynamoDB fail.
-6. **Model and endpoint.** Claude Opus 5.5 (`anthropic.claude-opus-5-5`)
-   through `AnthropicBedrockMantle(aws_region="us-west-2")`, with
+6. **Model and endpoint.** Claude Opus 5.5 through the US cross-region
+   inference profile `us.anthropic.claude-opus-5-5`, called with
+   `AnthropicBedrock(aws_region="us-west-2")` (bedrock-runtime), with
    `effort: medium`. Authentication is the Lambda role (SigV4), so there is
    no API key to store.
+
+   Anthropic recommends the newer `bedrock-mantle` endpoint
+   (`AnthropicBedrockMantle`), and that was the first choice. On this
+   account it returned 404 for every Claude model, including the openly
+   available Opus 4.8. Meanwhile `aws bedrock list-inference-profiles` lists
+   `us.` and `global.` profiles for Opus 5.5, so the code uses
+   bedrock-runtime. The `us.` profile keeps requests in US regions. The
+   `global.` profile would be slightly cheaper, but it can route anywhere.
 
 ## Why
 - **Bedrock rather than the Anthropic API directly:** IAM roles instead of
@@ -68,18 +78,21 @@ ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-mantle endpoint, us-west-2)
   report is about 3K tokens in and 1K out.
 
 ## Tradeoffs and open questions
-- **IAM is not fully least-privilege.** `bedrock-mantle:CreateInference`
-  has `Resource: "*"`, because AWS doesn't document a resource ARN format
-  for that action yet. It only allows model inference, which is billed
-  per use. Tighten it when AWS documents the ARNs.
-- **Regional endpoint.** The client targets us-west-2. Per Anthropic's
-  Bedrock docs, regional endpoints cost about 10% more than global routing.
-  At this volume that is under a cent.
+- **IAM.** The role gets `bedrock:InvokeModel` on just the two inference
+  profiles (Opus 5.5 and Opus 4.8) and their foundation models. The
+  foundation-model ARNs use region `*`, because a cross-region profile
+  can route to any US region. Nothing else in Bedrock is allowed.
+- **Revisit bedrock-mantle** if it becomes available on the account. It is
+  the endpoint Anthropic recommends, and only the client class and IAM
+  action would change.
 - **Not verified on a real flag yet.** The real car has no flags.
   `infra/run_report.sh <id> --claude` forces a Claude call to check access
   end to end.
 - **The schema uses `description` fields.** If Bedrock rejects any part of
-  the schema, the fallback email still goes out. The logs say why.
+  the schema, the fallback email still goes out. The logs say why. The
+  first live test (`run_report.sh --claude`) went to the fallback with
+  "model does not exist" on bedrock-mantle, and that failure is what led
+  to the endpoint switch.
 - **Duplicate email.** If SNS succeeds but the `REPORT#state` write fails,
   the EventBridge retry sends the email a second time. That's acceptable.
 - The emails are plain text. HTML and a read API come later, if at all.

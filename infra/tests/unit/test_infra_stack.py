@@ -246,7 +246,8 @@ def test_report_lambda_config(template):
     p = _fn(template, "ReportFn")["Properties"]
     assert p["Runtime"] == "python3.13" and p["Architectures"] == ["arm64"]
     env = p["Environment"]["Variables"]
-    assert env["MODEL_ID"] == "anthropic.claude-opus-5-5" and env["BEDROCK_REGION"] == "us-west-2"
+    assert env["MODEL_ID"] == "us.anthropic.claude-opus-5-5" and env["BEDROCK_REGION"] == "us-west-2"
+    assert env["FALLBACK_MODEL_ID"] == "us.anthropic.claude-opus-4-8"
     assert {"TABLE_NAME", "REPORT_BUCKET", "REPORT_TOPIC_ARN"} <= set(env)
 
 
@@ -272,7 +273,13 @@ def test_report_permissions_are_narrow(template):
     assert not any(a.startswith("s3:Get") or a.startswith("s3:Delete") for a in actions)
     assert "sns:Publish" in actions
     bedrock = [st for st in sts if any(a.startswith("bedrock") for a in _actions(st))]
-    assert [_actions(st) for st in bedrock] == [["bedrock-mantle:CreateInference"]]
+    assert [_actions(st) for st in bedrock] == [["bedrock:InvokeModel"]]
+    res = str(bedrock[0]["Resource"])
+    assert "*" != bedrock[0]["Resource"]
+    for needed in ["inference-profile/us.anthropic.claude-opus-5-5",
+                   "foundation-model/anthropic.claude-opus-5-5*",
+                   "inference-profile/us.anthropic.claude-opus-4-8"]:
+        assert needed in res
 
 
 def test_report_email_can_differ_from_alert_email():

@@ -24,7 +24,7 @@ nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes B
 | `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
 | `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
 | `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
-| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via Bedrock (`bedrock-mantle:CreateInference`). Writes only `reports/` in S3. Alarm `ReportErrors`. |
+| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via Bedrock inference profile `us.anthropic.claude-opus-5-5` (`bedrock:InvokeModel` on Opus 5.5/4.8 only). Writes only `reports/` in S3. Alarm `ReportErrors`. |
 | `ReportsTopic` | SNS topic for health reports (email via `-c alert_email=` or `-c report_email=`). |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and

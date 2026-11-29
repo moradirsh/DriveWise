@@ -100,11 +100,13 @@ Next (roadmap revised 2026-11-14):
    Baseline code must filter summaries by `summary_version` and committed TRIP items.
 5. Bedrock report Lambda + EventBridge + SNS (ADR 0006). Written 2026-11-28, not deployed yet:
    baseline PutEvents "BaselineCompleted" -> rule -> ReportFn -> Claude Opus 5.5 on Bedrock
-   (`anthropic.claude-opus-5-5`, AnthropicBedrockMantle, us-west-2; refusal fallback Opus 4.8) ->
+   (profile `us.anthropic.claude-opus-5-5`, AnthropicBedrock = bedrock-runtime; fallback Opus 4.8) ->
    S3 `reports/` + SNS ReportsTopic. Reports only new flags + Sunday digest; severity from rules;
    output schema + validate() so Claude can't add/drop findings; falls back to raw flags on failure.
-   Owner confirmed Opus 5.5 access in the Bedrock console (cross-region). IAM CreateInference is
-   Resource "*" (no documented ARN format). Test end to end: `infra/run_report.sh mazda6 --claude`.
+   Deployed 2026-11-29; first test fell back to rules: bedrock-mantle 404'd every Claude model on this
+   account, so switched to bedrock-runtime inference profiles (listed by `aws bedrock
+   list-inference-profiles`). IAM: InvokeModel on the two profiles + foundation models only.
+   Test end to end: `infra/run_report.sh mazda6 --claude` (expect written_by = the model id).
    Upload API and read API with caching: postponed (no second reader yet; scripts suffice).
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
 7. A30M ingest mapping.

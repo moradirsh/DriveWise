@@ -104,7 +104,7 @@ class FakeClaude:
         self.requests.append(kw)
         if self.error:
             raise self.error
-        return SimpleNamespace(stop_reason=self.stop, model="anthropic.claude-opus-5-5",
+        return SimpleNamespace(stop_reason=self.stop, model="us.anthropic.claude-opus-5-5",
                                content=[SimpleNamespace(type="thinking", thinking=""),
                                         SimpleNamespace(type="text", text=self.text or "")])
 
@@ -131,9 +131,9 @@ def test_new_flag_sends_claude_report():
     claude = FakeClaude(GOOD)
     out, t, s3, sns = run(SHIFT, state=[], claude=claude)
     assert out["status"] == "sent" and out["level"] == "keep_an_eye"
-    assert out["written_by"] == "anthropic.claude-opus-5-5"
+    assert out["written_by"] == "us.anthropic.claude-opus-5-5"
     req = claude.requests[0]
-    assert req["model"] == "anthropic.claude-opus-5-5"
+    assert req["model"] == "us.anthropic.claude-opus-5-5"
     assert req["output_config"]["format"]["schema"] == rp.REPORT_SCHEMA
     assert "keep an eye on" in sns[0]["Subject"] and "intake hoses" in sns[0]["Message"]
     assert s3[0]["Key"] == "reports/vehicle_id=car/2026-11-30_alert.json"
@@ -160,7 +160,7 @@ def test_refusal_still_sends_rule_based_report():
 
 
 def test_bedrock_error_still_sends_rule_based_report():
-    req = httpx2.Request("POST", "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages")
+    req = httpx2.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/model/x/invoke")
     err = anthropic.PermissionDeniedError("denied", response=httpx2.Response(403, request=req), body=None)
     out, _, _, sns = run(SHIFT, state=[], claude=FakeClaude(error=err))
     assert out["written_by"] == "rules" and "403" in sns[0]["Message"]
@@ -186,5 +186,5 @@ def test_use_claude_calls_model_even_without_flags():
     claude = FakeClaude(json.dumps({"headline": "All normal.", "data_notes": "", "findings": []}))
     out, _, _, sns = run(OK, claude=claude,
                          event={"vehicle_id": "car", "force": True, "use_claude": True})
-    assert claude.requests and out["written_by"] == "anthropic.claude-opus-5-5"
+    assert claude.requests and out["written_by"] == "us.anthropic.claude-opus-5-5"
     assert sns[0]["Message"].startswith("All normal.")

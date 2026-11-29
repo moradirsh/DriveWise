@@ -10,7 +10,8 @@ call Claude even when nothing is flagged (to test the Bedrock path).
   2. Report if new flags appeared since the previous run, or if it is the
      weekly digest day (Sunday UTC). Otherwise stop: no "all ok" spam.
   3. Severity comes from the flag types (report.severity), not from Claude.
-  4. If anything is flagged, Claude (Opus 5.5 on Bedrock) writes the
+  4. If anything is flagged, Claude (Opus 5.5 on Bedrock, via the US
+     cross-region inference profile on bedrock-runtime) writes the
      explanation as JSON in a fixed schema; report.validate() drops anything
      about unflagged metrics. If Claude fails or refuses, the email still goes
      out with the raw rule results (report.fallback_report).
@@ -28,14 +29,17 @@ try:
 except ImportError:  # running from repo root (tests)
     from lambdas.report import report as rp
 
-MODEL = os.environ.get("MODEL_ID", "anthropic.claude-opus-5-5")
+# US cross-region inference profiles: requests stay in US regions. The
+# bedrock-mantle endpoint (AnthropicBedrockMantle) returned 404 for every
+# Claude model on this account, so this uses bedrock-runtime (ADR 0006).
+MODEL = os.environ.get("MODEL_ID", "us.anthropic.claude-opus-5-5")
 # If Opus 5.5 declines (safety classifier), the SDK retries on this model.
-FALLBACK_MODEL = "anthropic.claude-opus-4-8"
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL_ID", "us.anthropic.claude-opus-4-8")
 DIGEST_WEEKDAY = 6  # Sunday
 
 
 def make_claude():
-    return anthropic.AnthropicBedrockMantle(
+    return anthropic.AnthropicBedrock(
         aws_region=os.environ.get("BEDROCK_REGION", "us-west-2"),
         timeout=120, max_retries=2,
         middleware=[anthropic.BetaRefusalFallbackMiddleware([{"model": FALLBACK_MODEL}])],
