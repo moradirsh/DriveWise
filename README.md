@@ -55,6 +55,7 @@ python -m venv .venv
 - [0004: SQS queue and dead-letter queue in front of ingest](docs/decisions/0004-sqs-queue-and-dlq.md)
 - [0005: Baselines and drift rules](docs/decisions/0005-baselines-and-drift-rules.md)
 - [0006: Health reports written by Claude on Bedrock](docs/decisions/0006-claude-reports-on-bedrock.md)
+- [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
 
 ## What I learned
 (Filled in as I build.)

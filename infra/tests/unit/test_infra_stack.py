@@ -4,6 +4,8 @@
 Run from infra/: python -m pytest -q
 Bundling is skipped here (aws:cdk:bundling-stacks = []), so tests don't pip install.
 """
+import json
+
 import aws_cdk as cdk
 import pytest
 from aws_cdk.assertions import Match, Template
@@ -293,3 +295,40 @@ def test_report_email_can_differ_from_alert_email():
 def test_alarm_when_report_fails(template):
     alarms = template.find_resources("AWS::CloudWatch::Alarm")
     assert any("ReportErrors" in name for name in alarms)
+
+
+# --- Step 6: dashboard ---
+
+def _dashboard_body(template):
+    [d] = template.find_resources("AWS::CloudWatch::Dashboard").values()
+    return json.dumps(d["Properties"]["DashboardBody"])
+
+
+def test_one_dashboard_named_drivewise(template):
+    template.resource_count_is("AWS::CloudWatch::Dashboard", 1)
+    template.has_resource_properties("AWS::CloudWatch::Dashboard", {"DashboardName": "DriveWise"})
+
+
+def test_dashboard_covers_every_stage(template):
+    body = _dashboard_body(template)
+    for ref in ["IngestFn", "BaselineFn", "ReportFn", "IngestQueue", "IngestDLQ", "Table",
+                "IngestLogs", "BaselineLogs", "ReportLogs", "written_by",
+                "IngestDLQNotEmpty", "BaselineErrors", "ReportErrors"]:
+        assert ref in body, ref
+
+
+def test_dashboard_adds_no_paid_custom_metrics(template):
+    # cost rule: metric filters / custom namespaces bill $0.30 per metric per month
+    template.resource_count_is("AWS::Logs::MetricFilter", 0)
+    assert "AWS/" in _dashboard_body(template)
+    for alarm in template.find_resources("AWS::CloudWatch::Alarm").values():
+        assert alarm["Properties"]["Namespace"].startswith("AWS/")
+
+
+def test_dashboard_rows_fit_the_24_column_grid(template):
+    import re
+    body = _dashboard_body(template)
+    xs = [int(x) for x in re.findall(r'\\"x\\":(\d+)', body)]
+    ws = [int(w) for w in re.findall(r'\\"width\\":(\d+)', body)]
+    assert xs and len(xs) == len(ws)
+    assert all(x + w <= 24 for x, w in zip(xs, ws))

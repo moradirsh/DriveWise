@@ -25,6 +25,7 @@ nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes B
 | `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
 | `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
 | `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via Bedrock inference profile `us.anthropic.claude-opus-5-5` (`bedrock:InvokeModel` on Opus 5.5/4.8 only). Writes only `reports/` in S3. Alarm `ReportErrors`. |
+| `Dashboard` (`DriveWise`) | Alarms, queue/DLQ depth, per-Lambda invocations/errors/duration, Logs Insights tables (ingest results, baseline runs, reports and who wrote them, errors). Free: AWS metrics + log queries only, no custom metrics (ADR 0007). URL in the `DashboardUrl` output. |
 | `ReportsTopic` | SNS topic for health reports (email via `-c alert_email=` or `-c report_email=`). |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and

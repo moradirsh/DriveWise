@@ -6,6 +6,8 @@ of the Lambda so files that keep failing are kept and alarmed on, not lost.
 Step 4: a baseline Lambda runs nightly and writes BASE# results (ADR 0005).
 Step 5: the baseline announces itself on EventBridge; a report Lambda has
 Claude (Bedrock) explain new flags and emails them via SNS (ADR 0006).
+Step 6: one CloudWatch dashboard (ADR 0007), built only from free AWS
+metrics and log queries, so it adds no custom-metric cost.
 See docs/decisions/0001 (S3 + DynamoDB), 0003 (key design), 0004 (queue + DLQ).
 Everything here is pay-per-use; nothing bills by the hour while idle.
 
@@ -329,6 +331,114 @@ class InfraStack(Stack):
         if report_email:
             reports_topic.add_subscription(subs.EmailSubscription(report_email))
 
+        # --- Step 6: dashboard (ADR 0007) ---
+        # Only metrics AWS publishes anyway + Logs Insights queries over the
+        # JSON lines the Lambdas already print. No custom metrics or metric
+        # filters (each would cost $0.30/month). Car health lives in the
+        # reports; this dashboard is about whether the pipeline works.
+        day = Duration.days(1)
+        hour = Duration.hours(1)
+
+        def fn_graph(title, fn):
+            return cloudwatch.GraphWidget(
+                title=title, width=8, height=6,
+                left=[fn.metric_invocations(period=hour, statistic="Sum", label="invocations"),
+                      fn.metric_errors(period=hour, statistic="Sum", label="errors")],
+                right=[fn.metric_duration(period=hour, statistic="Maximum", label="max duration (ms)")],
+            )
+
+        dashboard = cloudwatch.Dashboard(
+            self, "Dashboard",
+            dashboard_name="DriveWise",
+            default_interval=Duration.days(7),
+        )
+        dashboard.add_widgets(
+            cloudwatch.TextWidget(
+                width=24, height=2,
+                markdown=("# DriveWise pipeline\n"
+                          "Upload -> S3 -> SQS -> ingest -> DynamoDB; nightly baseline (11:00 UTC) -> "
+                          "report (Claude on Bedrock) -> email. Red alarm = something needs a look. "
+                          "Design: docs/decisions/0001-0007."),
+            ),
+        )
+        dashboard.add_widgets(
+            cloudwatch.AlarmStatusWidget(
+                title="Alarms", width=8, height=4,
+                alarms=[dlq_alarm, baseline_alarm, report_alarm],
+            ),
+            cloudwatch.SingleValueWidget(
+                title="Ingest queue now", width=16, height=4,
+                metrics=[
+                    queue.metric_approximate_number_of_messages_visible(
+                        period=Duration.minutes(5), statistic="Maximum", label="waiting"),
+                    queue.metric_approximate_age_of_oldest_message(
+                        period=Duration.minutes(5), statistic="Maximum", label="oldest (s)"),
+                    dlq.metric_approximate_number_of_messages_visible(
+                        period=Duration.minutes(5), statistic="Maximum", label="in DLQ"),
+                ],
+            ),
+        )
+        dashboard.add_widgets(
+            fn_graph("Ingest Lambda", ingest_fn),
+            fn_graph("Baseline Lambda (nightly)", baseline_fn),
+            fn_graph("Report Lambda", report_fn),
+        )
+        dashboard.add_widgets(
+            cloudwatch.LogQueryWidget(
+                title="Ingest results (files)", width=8, height=6,
+                log_group_names=[ingest_logs.log_group_name],
+                view=cloudwatch.LogQueryVisualizationType.TABLE,
+                query_lines=[
+                    "filter ispresent(status)",
+                    "stats count(*) as files by status",
+                    "sort files desc",
+                ],
+            ),
+            cloudwatch.LogQueryWidget(
+                title="Latest baseline runs", width=8, height=6,
+                log_group_names=[baseline_logs.log_group_name],
+                view=cloudwatch.LogQueryVisualizationType.TABLE,
+                query_lines=[
+                    "filter ispresent(vehicle) and ispresent(trips)",
+                    "fields @timestamp, vehicle, trips, status.ok as ok, status.flagged as flagged,"
+                    " status.insufficient_data as learning",
+                    "sort @timestamp desc",
+                    "limit 10",
+                ],
+            ),
+            cloudwatch.LogQueryWidget(
+                title="Reports (who wrote them)", width=8, height=6,
+                log_group_names=[report_logs.log_group_name],
+                view=cloudwatch.LogQueryVisualizationType.TABLE,
+                query_lines=[
+                    "filter ispresent(vehicle) and ispresent(digest)",
+                    "fields @timestamp, vehicle, status, level, written_by",
+                    "sort @timestamp desc",
+                    "limit 10",
+                ],
+            ),
+        )
+        dashboard.add_widgets(
+            cloudwatch.LogQueryWidget(
+                title="Errors and model fallbacks (all Lambdas)", width=16, height=6,
+                log_group_names=[ingest_logs.log_group_name, baseline_logs.log_group_name,
+                                 report_logs.log_group_name],
+                view=cloudwatch.LogQueryVisualizationType.TABLE,
+                query_lines=[
+                    "filter @message like /\"status\": \"failed\"|claude_error|claude_stop"
+                    "|claude_bad_output|ERROR|Task timed out/",
+                    "fields @timestamp, @log, @message",
+                    "sort @timestamp desc",
+                    "limit 20",
+                ],
+            ),
+            cloudwatch.GraphWidget(
+                title="DynamoDB capacity used (per day)", width=8, height=6,
+                left=[table.metric_consumed_read_capacity_units(period=day, statistic="Sum", label="reads"),
+                      table.metric_consumed_write_capacity_units(period=day, statistic="Sum", label="writes")],
+            ),
+        )
+
         CfnOutput(self, "RawBucketName", value=raw_bucket.bucket_name)
         CfnOutput(self, "TableName", value=table.table_name)
         CfnOutput(self, "IngestFunctionName", value=ingest_fn.function_name)
@@ -339,3 +449,6 @@ class InfraStack(Stack):
         CfnOutput(self, "BaselineLogGroupName", value=baseline_logs.log_group_name)
         CfnOutput(self, "ReportFunctionName", value=report_fn.function_name)
         CfnOutput(self, "ReportLogGroupName", value=report_logs.log_group_name)
+        CfnOutput(self, "DashboardUrl",
+                  value=f"https://{self.region}.console.aws.amazon.com/cloudwatch/home"
+                        f"?region={self.region}#dashboards/dashboard/{dashboard.dashboard_name}")
