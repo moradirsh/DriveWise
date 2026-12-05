@@ -56,6 +56,8 @@ then activate the venv; if `node --version` says v20, `deactivate; nvm use 22; h
 Keep the CDK venv out of home: `python3 -m venv /tmp/cdkvenv && source /tmp/cdkvenv/bin/activate &&
 pip install --no-cache-dir -r ~/DriveWise/infra/requirements.txt` (redo after CloudShell restarts).
 If out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* infra/cdk.out`.
+Shortcut: `cdkenv` (a function in CloudShell's ~/.bashrc, added 2026-12-05) recreates /tmp/cdkvenv if
+CloudShell wiped /tmp, activates it and cd's to ~/DriveWise/infra. New tabs load it automatically.
 CloudShell's CLI region = the console's region; the stack is in us-west-2 (smoke_test.sh pins it).
 CloudShell home dirs are per region. Since 2026-11-28 the repo clone + Node/CDK live in the
 **us-west-2** CloudShell, next to the stack (the old us-east-1 home is unused).
@@ -110,7 +112,7 @@ Next (roadmap revised 2026-11-14):
    Upload API and read API with caching: postponed (no second reader yet; scripts suffice).
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
    2026-12-04: `DriveWise` dashboard added to the stack (ADR 0007): free AWS metrics + Logs Insights
-   tables only, no custom metrics/metric filters. Not deployed yet. Bedrock: AWS support case opened
+   tables only, no custom metrics/metric filters. Deployed 2026-12-05. Bedrock: AWS support case opened
    (every Claude model 403 "not available for this account"; account is a few months old);
    reports run as rules-only fallback until access is granted. Remaining in step 6: README cost/results.
 7. A30M ingest mapping.
