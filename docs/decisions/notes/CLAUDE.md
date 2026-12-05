@@ -111,8 +111,12 @@ Next (roadmap revised 2026-11-14):
    Test end to end: `infra/run_report.sh mazda6 --claude` (expect written_by = the model id).
    Upload API and read API with caching: postponed (no second reader yet; scripts suffice).
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
+   2026-12-05: README rewritten (architecture, results, cost estimates, lessons); owner to verify
+   cost numbers and reword lessons in own voice. Cost Explorer has no data yet: around early January
+   2027, replace the README cost table with real numbers (Billing -> Bills by service, Free Tier usage).
    2026-12-04: `DriveWise` dashboard added to the stack (ADR 0007): free AWS metrics + Logs Insights
    tables only, no custom metrics/metric filters. Deployed 2026-12-05. Bedrock: AWS support case opened
    (every Claude model 403 "not available for this account"; account is a few months old);
    reports run as rules-only fallback until access is granted. Remaining in step 6: README cost/results.
-7. A30M ingest mapping.
+7. A30M ingest mapping, maybe?? depends we'll have to see data metrics and other factors that can 
+   be extracted from it. 

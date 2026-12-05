@@ -1,54 +1,115 @@
 # DriveWise
 
-Serverless AWS pipeline that ingests OBD-II telemetry from any gasoline vehicle,
-learns each car's own baseline, detects drift over time, and generates
-plain English health reports.
+I built a serverless AWS pipeline that reads the OBD-II data from my car, learns
+what "normal" looks like for *my* car, catches slow drift (fuel trims, coolant,
+battery) before it turns into a repair, and emails me a plain-English health
+report written by Claude.
 
-> Status: early development. Parsing, unit normalization, per-trip summaries and the
-> idempotent ingest handler work locally (tested against fake S3 and DynamoDB). AWS
-> infrastructure, baselines, detection, and reports are not built yet.
+> **Status:** It's deployed and running on my own car (a 2016 Mazda 6) with 17 real
+> drives so far. Ingest, baselines, drift detection, reports and the dashboard are all
+> live. The Claude step is running in its rules-only fallback for now, while I get
+> Bedrock model access enabled on my AWS account (more in [ADR 0006](docs/decisions/0006-claude-reports-on-bedrock.md)).
 
 ## Why I built this
-Scanner apps show live gauges and trouble codes. They don't track long-term
-trends or explain what changed. DriveWise focuses on predictive maintenance
-for an aging daily driver: catching slow drift (fuel trims, coolant temps,
-battery voltage) before it becomes a repair.
+My car is getting older, and I wanted to see problems coming instead of finding
+out at the shop. Scanner apps show live gauges and trouble codes, but they don't
+remember last month. They can't tell me my long-term fuel trim crept from +5% to
++9% over six weeks, and that kind of slow drift is the early warning for things
+like a vacuum leak, a dirty MAF sensor or weak fuel delivery. So I built
+something that keeps every trip, learns what's normal for my car, and tells me
+when something starts moving away from it.
 
-## Planned pipeline
-ingest -> store -> baseline -> detect -> report -> dashboard
-
-- **Ingest:** per-source adapters turn each app's export into one generic shape
-- **Store:** raw files in S3, per-second aggregates in DynamoDB keyed by `vehicle_id`
-- **Analyze:** per-vehicle baselines, then drift detection with rules and statistics
-- **Report:** detected findings sent to Claude for a plain-English explanation
-- **Observe:** CloudWatch metrics, alarms, and dashboard
-
-## Data sources
-| Source | Format | Status |
-|--------|--------|--------|
-| XTool AnyScan A30M | CSV, epoch-ms timestamps, `Name--unit` headers | Parser done |
-| ELM327 BLE dongle + Car Scanner | CSV, `SECONDS;PID;VALUE;UNITS` | Parser done |
-
-## Scope
-Works with OBD-II gasoline vehicles that expose standard (SAE J1979) PIDs.
-Manufacturer-specific parameters are stored when present but not required.
-EVs and most hybrids are out of scope.
-
-## Run the tests
-```bash
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements-dev.txt   # macOS/Linux: .venv/bin/python
-.venv/Scripts/python -m pytest -q
+## Architecture
 ```
+phone app CSV
+   |  upload (raw/vehicle_id=<id>/date=YYYY-MM-DD/...)
+   v
+S3 RawBucket --event--> SQS IngestQueue --> IngestFn --> DynamoDB (single table + GSI1)
+                              \__ 3 failures --> IngestDLQ --> alarm
 
-## Repo layout
-- `lambdas/ingest/`: source adapters and aggregation (working)
-- `lambdas/baseline|detect|report/`: not started
-- `infra/`: IaC, not started
-- `sample-data/`: real recordings (no VIN or GPS); see `.gitignore` rules
-- `docs/decisions/`: short notes on why each design choice was made
+EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
+                              |  "BaselineCompleted" event
+                              v
+                          ReportFn --> Claude Opus 5.5 (Amazon Bedrock) --> S3 reports/ + SNS email
+
+CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
+```
+I wrote everything in Python, the Lambdas and the infrastructure (AWS CDK). It
+runs in us-west-2, and everything is pay-per-use. Nothing bills me by the hour
+while it sits idle.
+
+## How it works
+1. **Ingest** ([handler](lambdas/ingest/handler.py)). I record drives with the Car
+   Scanner app and a Bluetooth OBD-II dongle, then upload the CSV.
+   - An adapter parses it, and an allowlist maps each sensor to one canonical name
+     and unit (°F to °C, mph to km/h, AFR to lambda).
+   - I boil each trip down to per-sensor stats in four driving conditions: all,
+     warm idle, warm steady cruise (60-110 km/h) and warm highway (above 110 km/h).
+     I split them because fuel trims only mean something once the engine is warm
+     and the speed is steady.
+   - I made ingest idempotent. The trip ID is a hash of the file, and the trip
+     record is written last as a commit marker, so retries and duplicate uploads
+     can't create double trips.
+2. **Baseline and drift** ([rules](lambdas/baseline/baseline.py)). Each trip gives
+   one number per sensor and condition: that trip's median.
+   - My car's "normal" is the median of its earlier trips, and the spread is the
+     MAD (a robust standard deviation).
+   - Four flags: outside a fixed safe range, one unusual trip, a shift (2 of the
+     last 3 trips moved), and a slow trend (a Theil-Sen slope over 90 days).
+   - I kept this rule-based on purpose. There's no machine learning, so I can
+     explain every single flag.
+3. **Report** ([report](lambdas/report/report.py)). I only get an email when a
+   *new* flag shows up, plus a Sunday digest, so I don't learn to ignore it.
+   - The rules decide how serious it is. Claude only writes the explanation, as
+     JSON in a fixed format.
+   - My code throws out anything Claude says about metrics that weren't flagged.
+   - If the model refuses or fails, the email still goes out with the raw flags.
+     An AI hiccup should never hide a real warning.
+4. **Observe.** I have alarms on the dead-letter queue and on Lambda errors, plus
+   one dashboard that tells me at a glance whether everything ran.
+
+## Results so far
+- **I've ingested 17 real drives** (50-116 minutes each, November 2026). When I
+  changed the summary format, I re-summarized all of them with one command
+  (`reprocess.sh`), and 17 of 17 came back clean.
+- **My car currently looks healthy, and the system agrees.** Every monitored
+  metric is `ok`. Long-term fuel trim sits around +5 to +6%, inside the usual
+  ±10% rule of thumb.
+- **No false alarms on synthetic data:** 0 in 200 runs of 90 steady trips. When I
+  fed it a step shift, a single odd trip, or a slow drift (+4% over 60 days), it
+  raised the right flag each time ([tests](tests/unit/test_baseline.py)).
+- **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
+  retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
+  off the alarm.
+- **Tests:** 69 unit tests (parsers, summaries, ingest, baseline, report with a
+  fake Claude), plus 34 checks on the generated CloudFormation (security, least
+  privilege, cost rules). None of them need an AWS account.
+
+## Cost
+I wanted this to cost basically nothing while it's idle, and I have a $10/month
+budget alarm as a safety net. These are my estimates for one car and about 10
+drives a week, based on AWS pricing. I'll replace them with real numbers from my
+bill once the pipeline has run for a full month:
+
+| Service | Why it's cheap | Est. / month |
+|---------|----------------|--------------|
+| Lambda (3 functions, arm64) | a few hundred short invocations | free tier |
+| SQS (queue + DLQ) | Lambda's idle long-polling stays under 1M requests | free tier |
+| DynamoDB (on-demand) | I only store per-trip summaries, KBs of data | < $0.05 |
+| S3 | raw CSVs (MBs), moved to Infrequent Access after 30 days | < $0.05 |
+| EventBridge, SNS email | a schedule, a few events and emails | free |
+| CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
+| Bedrock (Claude Opus 5.5) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
+| **Total** | | **well under $1** |
+
+Things I deliberately stayed away from: NAT gateways, ElastiCache, provisioned
+capacity, and custom metrics. Charting my car's actual values on the dashboard
+would have taken about 14 custom metrics, roughly $4 a month, which is 40% of my
+budget for numbers the weekly report already explains.
 
 ## Design decisions
+I wrote up every major decision: what I chose, what I considered instead, and
+the tradeoffs.
 - [0001: raw data in S3, aggregates in DynamoDB](docs/decisions/0001-raw-in-s3-aggregates-in-dynamodb.md)
 - [0002: sensor allowlist and canonical units at ingest](docs/decisions/0002-allowlist-and-canonical-units.md)
 - [0003: DynamoDB single-table key design](docs/decisions/0003-dynamodb-key-design.md)
@@ -58,4 +119,55 @@ python -m venv .venv
 - [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
 
 ## What I learned
-(Filled in as I build.)
+- **My real data proved my assumptions wrong.** I planned to watch short-term fuel
+  trim, but on my real drives its trip median was exactly 0.00 every single time.
+  It just swings around zero, and the long-term trim is what holds the actual
+  correction. I also found that a quarter to half of my morning commute was above
+  110 km/h, outside my "cruise" condition, so I added a highway condition.
+- **Sensor resolution messes with statistics.** Long-term trim moves in 0.78%
+  steps. When every trip reads the same value, the spread is zero, so any change
+  at all looks like "3 sigma". I had to give each metric a minimum change worth
+  reporting.
+- **I tested my detector against the exact drift it's for, and it failed at first.**
+  My first trend check projected "change per 30 days", and it quietly missed any
+  drift slower than the threshold per month, which is exactly the slow drift this
+  project exists to catch. A synthetic test caught it before my car could.
+- **Changing a data format needs a migration plan.** Adding the highway condition
+  would have left my old trips summarized the old way. I gave trips a summary
+  version and rebuilt the old ones by re-running ingest on the raw files in S3,
+  which I treat as the source of truth.
+- **I designed for at-least-once delivery everywhere.** S3 events, SQS and
+  EventBridge can all deliver the same thing twice, so every step is idempotent
+  or keyed deterministically.
+- **I let the AI explain, not decide.** Forcing Claude into a schema and checking
+  its output in code means "rules detect, AI explains" is enforced, not just
+  something I asked nicely for in a prompt.
+- **Cloud accounts have their own gates.** My account was blocked from every Claude
+  model on Bedrock until AWS support enabled it. One endpoint gave me 404s while
+  the other gave 403s, and telling those apart was most of the debugging.
+
+## Data sources
+| Source | Format | Status |
+|--------|--------|--------|
+| Car Scanner ELM OBD2 (iPhone) + Vgate iCar Pro BLE dongle | CSV, `SECONDS;PID;VALUE;UNITS` | What I use day to day |
+| XTool AnyScan A30M | CSV, epoch-ms timestamps, `Name--unit` headers | Parser done, not wired into ingest yet |
+
+It works with OBD-II gasoline vehicles that expose standard (SAE J1979) PIDs.
+EVs and most hybrids are out of scope.
+
+## Run it
+Tests (no AWS account needed):
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements-dev.txt   # macOS/Linux: .venv/bin/python
+.venv/Scripts/python -m pytest -q
+```
+For deploying, smoke tests and my helper scripts, see [infra/README.md](infra/README.md).
+
+## Repo layout
+- `lambdas/ingest/`: CSV adapters, trip summaries, ingest handler
+- `lambdas/baseline/`: drift rules and the nightly baseline Lambda
+- `lambdas/report/`: report rules and the Claude-on-Bedrock Lambda
+- `infra/`: AWS CDK stack, its tests, and my CloudShell scripts (smoke test, upload, reprocess, run)
+- `sample-data/`: two small public samples (no VIN or GPS); my full drives stay private
+- `docs/decisions/`: my architecture decision records
