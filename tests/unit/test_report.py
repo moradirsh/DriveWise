@@ -104,7 +104,7 @@ class FakeClaude:
         self.requests.append(kw)
         if self.error:
             raise self.error
-        return SimpleNamespace(stop_reason=self.stop, model="us.anthropic.claude-opus-5-5",
+        return SimpleNamespace(stop_reason=self.stop, model="claude-opus-5-5",
                                content=[SimpleNamespace(type="thinking", thinking=""),
                                         SimpleNamespace(type="text", text=self.text or "")])
 
@@ -131,9 +131,9 @@ def test_new_flag_sends_claude_report():
     claude = FakeClaude(GOOD)
     out, t, s3, sns = run(SHIFT, state=[], claude=claude)
     assert out["status"] == "sent" and out["level"] == "keep_an_eye"
-    assert out["written_by"] == "us.anthropic.claude-opus-5-5"
+    assert out["written_by"] == "claude-opus-5-5"
     req = claude.requests[0]
-    assert req["model"] == "us.anthropic.claude-opus-5-5"
+    assert req["model"] == "claude-opus-5-5"
     assert req["output_config"]["format"]["schema"] == rp.REPORT_SCHEMA
     assert "keep an eye on" in sns[0]["Subject"] and "intake hoses" in sns[0]["Message"]
     assert s3[0]["Key"] == "reports/vehicle_id=car/2026-11-30_alert.json"
@@ -160,7 +160,7 @@ def test_refusal_still_sends_rule_based_report():
 
 
 def test_bedrock_error_still_sends_rule_based_report():
-    req = httpx2.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/model/x/invoke")
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
     err = anthropic.PermissionDeniedError("denied", response=httpx2.Response(403, request=req), body=None)
     out, _, _, sns = run(SHIFT, state=[], claude=FakeClaude(error=err))
     assert out["written_by"] == "rules" and "403" in sns[0]["Message"]
@@ -186,5 +186,39 @@ def test_use_claude_calls_model_even_without_flags():
     claude = FakeClaude(json.dumps({"headline": "All normal.", "data_notes": "", "findings": []}))
     out, _, _, sns = run(OK, claude=claude,
                          event={"vehicle_id": "car", "force": True, "use_claude": True})
-    assert claude.requests and out["written_by"] == "us.anthropic.claude-opus-5-5"
+    assert claude.requests and out["written_by"] == "claude-opus-5-5"
     assert sns[0]["Message"].startswith("All normal.")
+
+
+def test_anthropic_provider_asks_for_server_side_fallback():
+    claude = FakeClaude(GOOD)
+    run(SHIFT, state=[], claude=claude)
+    req = claude.requests[0]
+    assert req["fallbacks"] == "default"
+    assert req["betas"] == ["server-side-fallback-2026-07-01"]
+
+
+def test_bedrock_provider_sends_no_server_side_fallback(monkeypatch):
+    monkeypatch.setattr(h, "PROVIDER", "bedrock")
+    claude = FakeClaude(GOOD)
+    run(SHIFT, state=[], claude=claude)
+    assert "fallbacks" not in claude.requests[0] and "betas" not in claude.requests[0]
+
+
+class FakeSSM:
+    def __init__(self):
+        self.calls = []
+
+    def get_parameter(self, Name, WithDecryption):
+        self.calls.append((Name, WithDecryption))
+        return {"Parameter": {"Value": "sk-test"}}
+
+
+def test_api_key_comes_from_ssm_once_and_decrypted(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_KEY_PARAM", "/drivewise/anthropic-api-key")
+    monkeypatch.setattr(h, "_api_key", None)
+    ssm = FakeSSM()
+    c1 = h.make_claude(ssm=ssm)
+    h.make_claude(ssm=ssm)
+    assert ssm.calls == [("/drivewise/anthropic-api-key", True)]  # cached after first read
+    assert isinstance(c1, anthropic.Anthropic) and c1.api_key == "sk-test"

@@ -110,6 +110,11 @@ Next (roadmap revised 2026-11-14):
    list-inference-profiles`). IAM: InvokeModel on the two profiles + foundation models only.
    Test end to end: `infra/run_report.sh mazda6 --claude` (expect written_by = the model id).
    Upload API and read API with caching: postponed (no second reader yet; scripts suffice).
+   2026-12-07: AWS support declined Bedrock access (no reason; account ~7 months old). Report Lambda
+   now has a provider switch: default `anthropic` (Anthropic API, model `claude-opus-5-5`, key in SSM
+   SecureString `/drivewise/anthropic-api-key`, created by hand, IAM ssm:GetParameter on that one
+   parameter, server-side refusal fallback `fallbacks: "default"`); `-c llm_provider=bedrock` restores
+   the Bedrock path. Owner has $20 Anthropic API credit. ADR 0006 update section.
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
    2026-12-05: README rewritten (architecture, results, cost estimates, lessons); owner to verify
    cost numbers and reword lessons in own voice. Cost Explorer has no data yet: around early January

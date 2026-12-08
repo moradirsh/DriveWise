@@ -53,6 +53,11 @@ REPORT_SRC = REPO_ROOT / "lambdas" / "report"
 REPORT_PREFIX = "reports/"
 # US cross-region inference profiles (bedrock-runtime). Fallback is used only
 # when Opus 5.5 declines a request (ADR 0006).
+# Which LLM provider the report Lambda uses: `-c llm_provider=bedrock` to switch.
+# Default is the Anthropic API, because Bedrock model access was denied on this
+# account (ADR 0006). The key lives in SSM, never in the repo or the template.
+ANTHROPIC_MODEL = "claude-opus-5-5"
+ANTHROPIC_KEY_PARAM = "/drivewise/anthropic-api-key"
 BEDROCK_MODEL = "anthropic.claude-opus-5-5"
 BEDROCK_FALLBACK = "anthropic.claude-opus-4-8"
 PROFILE_PREFIX = "us."
@@ -266,6 +271,16 @@ class InfraStack(Stack):
             retention=logs.RetentionDays.TWO_WEEKS,
             removal_policy=RemovalPolicy.DESTROY,
         )
+        provider = self.node.try_get_context("llm_provider") or "anthropic"
+        if provider not in ("anthropic", "bedrock"):
+            raise ValueError(f"llm_provider must be 'anthropic' or 'bedrock', got {provider!r}")
+        if provider == "bedrock":
+            provider_env = {"MODEL_ID": PROFILE_PREFIX + BEDROCK_MODEL,
+                            "FALLBACK_MODEL_ID": PROFILE_PREFIX + BEDROCK_FALLBACK,
+                            "BEDROCK_REGION": self.region}
+        else:
+            provider_env = {"MODEL_ID": ANTHROPIC_MODEL,
+                            "ANTHROPIC_KEY_PARAM": ANTHROPIC_KEY_PARAM}
         report_fn = lambda_.Function(
             self, "ReportFn",
             runtime=lambda_.Runtime.PYTHON_3_13,
@@ -278,9 +293,8 @@ class InfraStack(Stack):
                 "TABLE_NAME": table.table_name,
                 "REPORT_BUCKET": raw_bucket.bucket_name,
                 "REPORT_TOPIC_ARN": reports_topic.topic_arn,
-                "MODEL_ID": PROFILE_PREFIX + BEDROCK_MODEL,
-                "FALLBACK_MODEL_ID": PROFILE_PREFIX + BEDROCK_FALLBACK,
-                "BEDROCK_REGION": self.region,
+                "LLM_PROVIDER": provider,
+                **provider_env,
             },
             log_group=report_logs,
         )
@@ -288,17 +302,29 @@ class InfraStack(Stack):
         table.grant(report_fn, "dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem")
         raw_bucket.grant_put(report_fn, f"{REPORT_PREFIX}*")  # can write reports/, can't touch raw/
         reports_topic.grant_publish(report_fn)
-        # Claude on Bedrock through a cross-region inference profile. Invoking a
-        # profile needs InvokeModel on the profile itself AND on the underlying
-        # foundation model in every region the profile may route to (hence the
-        # "*" region). Only these two models; nothing else in Bedrock.
-        models = [BEDROCK_MODEL, BEDROCK_FALLBACK]
-        report_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["bedrock:InvokeModel"],
-            resources=[f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/{PROFILE_PREFIX}{m}"
-                       for m in models]
-                      + [f"arn:aws:bedrock:*::foundation-model/{m}*" for m in models],
-        ))
+        # Only the active provider's permission is granted.
+        if provider == "bedrock":
+            # Invoking a cross-region inference profile needs InvokeModel on the
+            # profile itself AND on the underlying foundation model in every
+            # region it may route to (hence the "*" region). Only these two models.
+            models = [BEDROCK_MODEL, BEDROCK_FALLBACK]
+            report_fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["bedrock:InvokeModel"],
+                resources=[f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/{PROFILE_PREFIX}{m}"
+                           for m in models]
+                          + [f"arn:aws:bedrock:*::foundation-model/{m}*" for m in models],
+            ))
+        else:
+            # Read exactly one parameter: the Anthropic API key. It is a
+            # SecureString under the AWS-managed aws/ssm KMS key, whose key
+            # policy already lets SSM decrypt for authorized callers in this
+            # account, so no kms:Decrypt grant is needed. The parameter is
+            # created by hand (infra/README.md), so the key never appears in
+            # the repo or the CloudFormation template.
+            report_fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["ssm:GetParameter"],
+                resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{ANTHROPIC_KEY_PARAM}"],
+            ))
 
         # Baseline -> EventBridge (default bus) -> report.
         baseline_fn.add_to_role_policy(iam.PolicyStatement(

@@ -9,7 +9,7 @@ upload CSV -> S3 RawBucket (raw/*.csv) -> IngestQueue -> IngestFn -> DynamoDB Ta
                                               └─ 3 failures -> IngestDLQ -> alarm (optional email)
 
 nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes BASE#<param>#<window>
-                  BaselineFn -> EventBridge "BaselineCompleted" -> ReportFn -> Claude (Bedrock)
+                  BaselineFn -> EventBridge "BaselineCompleted" -> ReportFn -> Claude (Anthropic API; Bedrock optional)
                                                                    -> S3 reports/ + ReportsTopic email
 ```
 
@@ -24,7 +24,7 @@ nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes B
 | `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
 | `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
 | `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
-| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via Bedrock inference profile `us.anthropic.claude-opus-5-5` (`bedrock:InvokeModel` on Opus 5.5/4.8 only). Writes only `reports/` in S3. Alarm `ReportErrors`. |
+| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via the Anthropic API by default: key from SSM `/drivewise/anthropic-api-key`, IAM `ssm:GetParameter` on that one parameter. With `-c llm_provider=bedrock`: inference profile `us.anthropic.claude-opus-5-5`, `bedrock:InvokeModel` on Opus 5.5/4.8 only. Writes only `reports/` in S3. Alarm `ReportErrors`. |
 | `Dashboard` (`DriveWise`) | Alarms, queue/DLQ depth, per-Lambda invocations/errors/duration, Logs Insights tables (ingest results, baseline runs, reports and who wrote them, errors). Free: AWS metrics + log queries only, no custom metrics (ADR 0007). URL in the `DashboardUrl` output. |
 | `ReportsTopic` | SNS topic for health reports (email via `-c alert_email=` or `-c report_email=`). |
 
@@ -44,10 +44,12 @@ cdk deploy                               # or: cdk deploy -c alert_email=you@exa
 ./smoke_test.sh     # upload the sample twice; expect 1 trip, then "duplicate"
 ./smoke_test.sh --dlq   # also: a broken CSV must reach the DLQ (~20 min)
 ./run_baseline.sh mazda6   # run the baseline now and show the saved results
-./run_report.sh mazda6 --claude   # send a report now; --claude forces a Bedrock call
+./run_report.sh mazda6 --claude   # send a report now; --claude forces a Claude call
 ```
 
-Bedrock: Claude Opus 5.5 must be enabled for the account (Bedrock console, us-west-2).
+Claude key (one time, default provider): store your Anthropic API key in SSM. Never commit it or paste it anywhere else:
+`read -rs -p "Anthropic API key: " KEY; echo; aws ssm put-parameter --region us-west-2 --name /drivewise/anthropic-api-key --type SecureString --value "$KEY" --overwrite; unset KEY`
+To use Bedrock instead (needs Anthropic model access on the account): `cdk deploy -c llm_provider=bedrock ...`.
 With `alert_email` (or `report_email`), AWS sends a confirmation email; click it or alarms won't
 be delivered. Replay dead-lettered files after a fix with "Start DLQ redrive"
 in the SQS console.

@@ -7,8 +7,9 @@ report written by Claude.
 
 > **Status:** It's deployed and running on my own car (a 2016 Mazda 6) with 17 real
 > drives so far. Ingest, baselines, drift detection, reports and the dashboard are all
-> live. The Claude step is running in its rules-only fallback for now, while I get
-> Bedrock model access enabled on my AWS account (more in [ADR 0006](docs/decisions/0006-claude-reports-on-bedrock.md)).
+> live. The reports use Claude through Anthropic's API. I built them for Amazon
+> Bedrock first, but AWS wouldn't enable Claude on my account, so I made the
+> provider a deploy-time switch (more in [ADR 0006](docs/decisions/0006-claude-reports-on-bedrock.md)).
 
 ## Why I built this
 My car is getting older, and I wanted to see problems coming instead of finding
@@ -30,7 +31,7 @@ S3 RawBucket --event--> SQS IngestQueue --> IngestFn --> DynamoDB (single table 
 EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
                               |  "BaselineCompleted" event
                               v
-                          ReportFn --> Claude Opus 5.5 (Amazon Bedrock) --> S3 reports/ + SNS email
+                          ReportFn --> Claude Opus 5.5 (Anthropic API, or Bedrock) --> S3 reports/ + SNS email
 
 CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
 ```
@@ -99,7 +100,8 @@ bill once the pipeline has run for a full month:
 | S3 | raw CSVs (MBs), moved to Infrequent Access after 30 days | < $0.05 |
 | EventBridge, SNS email | a schedule, a few events and emails | free |
 | CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
-| Bedrock (Claude Opus 5.5) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
+| Claude Opus 5.5 (Anthropic API, billed by Anthropic) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
+| SSM Parameter Store | one SecureString for the API key (standard tier) | free |
 | **Total** | | **well under $1** |
 
 Things I deliberately stayed away from: NAT gateways, ElastiCache, provisioned
@@ -115,7 +117,7 @@ the tradeoffs.
 - [0003: DynamoDB single-table key design](docs/decisions/0003-dynamodb-key-design.md)
 - [0004: SQS queue and dead-letter queue in front of ingest](docs/decisions/0004-sqs-queue-and-dlq.md)
 - [0005: Baselines and drift rules](docs/decisions/0005-baselines-and-drift-rules.md)
-- [0006: Health reports written by Claude on Bedrock](docs/decisions/0006-claude-reports-on-bedrock.md)
+- [0006: Health reports written by Claude (Anthropic API, Bedrock optional)](docs/decisions/0006-claude-reports-on-bedrock.md)
 - [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
 
 ## What I learned
@@ -142,9 +144,13 @@ the tradeoffs.
 - **I let the AI explain, not decide.** Forcing Claude into a schema and checking
   its output in code means "rules detect, AI explains" is enforced, not just
   something I asked nicely for in a prompt.
-- **Cloud accounts have their own gates.** My account was blocked from every Claude
-  model on Bedrock until AWS support enabled it. One endpoint gave me 404s while
-  the other gave 403s, and telling those apart was most of the debugging.
+- **Cloud accounts have their own gates, so plan for them.** My AWS account was
+  blocked from every Claude model on Bedrock. One endpoint gave me 404s while the
+  other gave 403s, and telling those apart was most of the debugging. AWS support
+  then declined to enable it, most likely because my account was only about 7 months
+  old. Instead of rewriting anything, I made the model provider a deploy-time
+  switch: the Anthropic API by default, with the key in SSM Parameter Store that
+  only the report Lambda can read, and Bedrock one flag away.
 
 ## Data sources
 | Source | Format | Status |
@@ -167,7 +173,7 @@ For deploying, smoke tests and my helper scripts, see [infra/README.md](infra/RE
 ## Repo layout
 - `lambdas/ingest/`: CSV adapters, trip summaries, ingest handler
 - `lambdas/baseline/`: drift rules and the nightly baseline Lambda
-- `lambdas/report/`: report rules and the Claude-on-Bedrock Lambda
+- `lambdas/report/`: report rules and the Claude report Lambda (Anthropic API or Bedrock)
 - `infra/`: AWS CDK stack, its tests, and my CloudShell scripts (smoke test, upload, reprocess, run)
 - `sample-data/`: two small public samples (no VIN or GPS); my full drives stay private
 - `docs/decisions/`: my architecture decision records

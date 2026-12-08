@@ -244,13 +244,32 @@ def test_alarm_when_baseline_fails(template):
 
 # --- Step 5: report Lambda ---
 
-def test_report_lambda_config(template):
+def _stack(**context):
+    app = cdk.App(context={"aws:cdk:bundling-stacks": [], **context})
+    return Template.from_stack(InfraStack(app, "CtxStack",
+                               env=cdk.Environment(account="123456789012", region="us-west-2")))
+
+
+def test_report_lambda_defaults_to_anthropic_api(template):
     p = _fn(template, "ReportFn")["Properties"]
     assert p["Runtime"] == "python3.13" and p["Architectures"] == ["arm64"]
     env = p["Environment"]["Variables"]
-    assert env["MODEL_ID"] == "us.anthropic.claude-opus-5-5" and env["BEDROCK_REGION"] == "us-west-2"
-    assert env["FALLBACK_MODEL_ID"] == "us.anthropic.claude-opus-4-8"
+    assert env["LLM_PROVIDER"] == "anthropic" and env["MODEL_ID"] == "claude-opus-5-5"
+    assert env["ANTHROPIC_KEY_PARAM"] == "/drivewise/anthropic-api-key"
     assert {"TABLE_NAME", "REPORT_BUCKET", "REPORT_TOPIC_ARN"} <= set(env)
+    assert "sk-" not in json.dumps(template.to_json())  # no key in the template
+
+
+def test_report_lambda_can_switch_to_bedrock():
+    t = _stack(llm_provider="bedrock")
+    env = _fn(t, "ReportFn")["Properties"]["Environment"]["Variables"]
+    assert env["LLM_PROVIDER"] == "bedrock" and env["MODEL_ID"] == "us.anthropic.claude-opus-5-5"
+    assert env["FALLBACK_MODEL_ID"] == "us.anthropic.claude-opus-4-8"
+
+
+def test_unknown_provider_is_rejected():
+    with pytest.raises(Exception, match="llm_provider"):
+        _stack(llm_provider="openai")
 
 
 def test_report_runs_on_baseline_event(template):
@@ -265,8 +284,7 @@ def test_baseline_may_only_put_events_on_default_bus(template):
     assert len(sts) == 1 and "event-bus/default" in str(sts[0]["Resource"])
 
 
-def test_report_permissions_are_narrow(template):
-    sts = _policy_statements(template, "ReportFn")
+def _report_common_checks(sts):
     actions = {a for st in sts for a in _actions(st)}
     ddb = {a for a in actions if a.startswith("dynamodb:")}
     assert ddb == {"dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem"}
@@ -274,10 +292,26 @@ def test_report_permissions_are_narrow(template):
     assert all("/reports/*" in str(st["Resource"]) for st in s3_sts)
     assert not any(a.startswith("s3:Get") or a.startswith("s3:Delete") for a in actions)
     assert "sns:Publish" in actions
+    return actions
+
+
+def test_report_permissions_anthropic(template):
+    sts = _policy_statements(template, "ReportFn")
+    actions = _report_common_checks(sts)
+    assert not any(a.startswith("bedrock") for a in actions)
+    ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
+    assert len(ssm) == 1 and _actions(ssm[0]) == ["ssm:GetParameter"]
+    assert "parameter/drivewise/anthropic-api-key" in str(ssm[0]["Resource"])
+    assert "*" not in str(ssm[0]["Resource"]).split("parameter/")[-1]
+
+
+def test_report_permissions_bedrock():
+    sts = _policy_statements(_stack(llm_provider="bedrock"), "ReportFn")
+    actions = _report_common_checks(sts)
+    assert not any(a.startswith("ssm:") for a in actions)
     bedrock = [st for st in sts if any(a.startswith("bedrock") for a in _actions(st))]
     assert [_actions(st) for st in bedrock] == [["bedrock:InvokeModel"]]
     res = str(bedrock[0]["Resource"])
-    assert "*" != bedrock[0]["Resource"]
     for needed in ["inference-profile/us.anthropic.claude-opus-5-5",
                    "foundation-model/anthropic.claude-opus-5-5*",
                    "inference-profile/us.anthropic.claude-opus-4-8"]:

@@ -1,4 +1,4 @@
-# 0006: Health reports written by Claude on Bedrock
+# 0006: Health reports written by Claude (Anthropic API, Bedrock optional)
 
 Status: accepted (not yet verified against a live flag)
 
@@ -96,3 +96,36 @@ ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-runtime, US cross-region inferenc
 - **Duplicate email.** If SNS succeeds but the `REPORT#state` write fails,
   the EventBridge retry sends the email a second time. That's acceptable.
 - The emails are plain text. HTML and a read API come later, if at all.
+
+## Update (2026-12-07): Anthropic API as the default provider
+AWS support declined to enable Anthropic models on Bedrock for this account,
+without giving a reason. The account is about 7 months old, and every Claude
+model returned 403 "not available for this account". The report step now
+supports two providers, chosen at deploy time:
+
+| | `anthropic` (default) | `bedrock` (`-c llm_provider=bedrock`) |
+|---|---|---|
+| Client | `anthropic.Anthropic` | `anthropic.AnthropicBedrock` |
+| Model | `claude-opus-5-5` | `us.anthropic.claude-opus-5-5` |
+| Auth | API key from SSM SecureString `/drivewise/anthropic-api-key` | Lambda IAM role (SigV4) |
+| IAM | `ssm:GetParameter` on that one parameter | `bedrock:InvokeModel` on two profiles and models |
+| Refusals | retried server-side (`fallbacks: "default"`) | retried client-side (middleware, Opus 4.8) |
+| Billing | Anthropic account (prepaid credits) | AWS bill |
+
+- **Only the active provider's permission is granted.** A stack test checks
+  both variants.
+- **Storing the key.** I create it by hand once
+  (`aws ssm put-parameter --type SecureString`, see infra/README.md), so it is
+  never in the repo, the CDK code or the CloudFormation template. SSM
+  Parameter Store standard parameters are free, unlike Secrets Manager
+  ($0.40 per secret per month). Rotation is manual, which is fine for one
+  personal key. The Lambda reads it once per cold start.
+- **Decryption.** It uses the AWS-managed `aws/ssm` key, whose key policy lets
+  SSM decrypt for authorized principals in the account, so no `kms:Decrypt`
+  grant is needed.
+- **No NAT gateway.** The Lambdas are not in a VPC, so they reach
+  api.anthropic.com directly.
+- **Tradeoffs.** There is now a secret to manage, the model is billed outside
+  AWS, and the trip summaries leave the AWS account to go to Anthropic. They
+  are only my own car's sensor statistics, so that is acceptable. The prompt,
+  schema, validation and fallback behaviour are identical for both providers.

@@ -4,19 +4,26 @@
 Triggered by the baseline's "BaselineCompleted" EventBridge event (one per
 vehicle), or by hand: {"vehicle_id": "mazda6", "digest": true}. Add
 "force": true to send even when nothing changed, and "use_claude": true to
-call Claude even when nothing is flagged (to test the Bedrock path).
+call Claude even when nothing is flagged (to test the model path).
 
   1. Load the vehicle's BASE# results (what the rules decided).
   2. Report if new flags appeared since the previous run, or if it is the
      weekly digest day (Sunday UTC). Otherwise stop: no "all ok" spam.
   3. Severity comes from the flag types (report.severity), not from Claude.
-  4. If anything is flagged, Claude (Opus 5.5 on Bedrock, via the US
-     cross-region inference profile on bedrock-runtime) writes the
-     explanation as JSON in a fixed schema; report.validate() drops anything
-     about unflagged metrics. If Claude fails or refuses, the email still goes
-     out with the raw rule results (report.fallback_report).
+  4. If anything is flagged, Claude Opus 5.5 writes the explanation as JSON
+     in a fixed schema; report.validate() drops anything about unflagged
+     metrics. If Claude fails or refuses, the email still goes out with the
+     raw rule results (report.fallback_report).
   5. Save the report to S3 (reports/vehicle_id=<id>/...), email it via SNS,
      then record this run's flags in REPORT#state for the next comparison.
+
+Provider (LLM_PROVIDER, set by the stack; ADR 0006):
+  anthropic  Anthropic API. The key is read from SSM Parameter Store
+             (SecureString, ANTHROPIC_KEY_PARAM) on first use; refusals are
+             retried server-side on a fallback model ("fallbacks": "default").
+  bedrock    Amazon Bedrock via a US cross-region inference profile; IAM role
+             auth, refusals retried client-side (middleware). Blocked on this
+             AWS account for now, kept so switching back is one deploy.
 """
 import json
 import os
@@ -29,21 +36,44 @@ try:
 except ImportError:  # running from repo root (tests)
     from lambdas.report import report as rp
 
-# US cross-region inference profiles: requests stay in US regions. The
-# bedrock-mantle endpoint (AnthropicBedrockMantle) returned 404 for every
-# Claude model on this account, so this uses bedrock-runtime (ADR 0006).
-MODEL = os.environ.get("MODEL_ID", "us.anthropic.claude-opus-5-5")
-# If Opus 5.5 declines (safety classifier), the SDK retries on this model.
-FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL_ID", "us.anthropic.claude-opus-4-8")
+PROVIDER = os.environ.get("LLM_PROVIDER", "anthropic")
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "bedrock": "us.anthropic.claude-opus-5-5"}
+MODEL = os.environ.get("MODEL_ID", DEFAULT_MODELS[PROVIDER])
+# Bedrock only: if Opus 5.5 declines, the SDK middleware retries on this model.
+BEDROCK_FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL_ID", "us.anthropic.claude-opus-4-8")
 DIGEST_WEEKDAY = 6  # Sunday
 
+_api_key = None  # cached across warm invocations: one SSM read per cold start
 
-def make_claude():
-    return anthropic.AnthropicBedrock(
-        aws_region=os.environ.get("BEDROCK_REGION", "us-west-2"),
-        timeout=120, max_retries=2,
-        middleware=[anthropic.BetaRefusalFallbackMiddleware([{"model": FALLBACK_MODEL}])],
-    )
+
+def _anthropic_key(ssm=None):
+    global _api_key
+    if _api_key is None:
+        if ssm is None:
+            import boto3
+            ssm = boto3.client("ssm")
+        _api_key = ssm.get_parameter(Name=os.environ["ANTHROPIC_KEY_PARAM"],
+                                     WithDecryption=True)["Parameter"]["Value"]
+    return _api_key
+
+
+def make_claude(ssm=None):
+    if PROVIDER == "bedrock":
+        return anthropic.AnthropicBedrock(
+            aws_region=os.environ.get("BEDROCK_REGION", "us-west-2"),
+            timeout=120, max_retries=2,
+            middleware=[anthropic.BetaRefusalFallbackMiddleware([{"model": BEDROCK_FALLBACK_MODEL}])],
+        )
+    return anthropic.Anthropic(api_key=_anthropic_key(ssm), timeout=120, max_retries=2)
+
+
+def provider_extras():
+    """Request fields that differ by provider. The Anthropic API re-runs a
+    declined request on a suitable fallback model inside the same call;
+    Bedrock has no server-side fallbacks (the middleware handles it there)."""
+    if PROVIDER == "bedrock":
+        return {}
+    return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
 
 
 def explain(claude, vehicle_id, results):
@@ -57,6 +87,7 @@ def explain(claude, vehicle_id, results):
             messages=[{"role": "user", "content": rp.user_message(payload)}],
             output_config={"effort": "medium",
                            "format": {"type": "json_schema", "schema": rp.REPORT_SCHEMA}},
+            **provider_extras(),
         )
     except anthropic.APIStatusError as e:
         print(json.dumps({"claude_error": f"HTTP {e.status_code}: {e.message}"}))

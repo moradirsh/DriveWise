@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Send a health report now (instead of waiting for the nightly baseline -> report chain).
 # Run in CloudShell from infra/. Usage: ./run_report.sh <vehicle_id> [--claude]
-#   --claude  call Claude even if nothing is flagged (checks Bedrock access end to end)
+#   --claude  call Claude even if nothing is flagged (checks the model path end to end)
 # Always sends (force), as a digest. Needs a baseline first: ./run_baseline.sh <vehicle_id>
 set -euo pipefail
 export AWS_REGION=us-west-2 AWS_DEFAULT_REGION=us-west-2
