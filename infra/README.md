@@ -24,8 +24,9 @@ nightly 11:00 UTC: BaselineNightly -> BaselineFn -> reads TRIP#/SUM# -> writes B
 | `IngestDLQ` | Messages that failed 3 times, kept 14 days. Alarm `IngestDLQNotEmpty` fires on 1 or more (ADR 0004). |
 | `BaselineFn` | Python 3.13, arm64, 256 MB, 120 s. Code is `lambdas/baseline/` (ADR 0005). DynamoDB `Query` and `BatchWriteItem` only; S3 can only list `raw/` folder names. |
 | `BaselineNightly` | EventBridge schedule, 11:00 UTC daily, 2 retries. Alarm `BaselineErrors` fires on any failed run. |
-| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via the Anthropic API by default: key from SSM `/drivewise/anthropic-api-key`, IAM `ssm:GetParameter` on that one parameter. With `-c llm_provider=bedrock`: inference profile `us.anthropic.claude-opus-5-5`, `bedrock:InvokeModel` on Opus 5.5/4.8 only. Writes only `reports/` in S3. Alarm `ReportErrors`. |
+| `ReportFn` | Python 3.13, arm64, 512 MB, 300 s, ~85 MB bundle (Anthropic SDK). Runs on each `BaselineCompleted` event; reports new flags and a Sunday digest (ADR 0006). Claude Opus 5.5 via the Anthropic API by default: key from SSM `/drivewise/anthropic-api-key`, IAM `ssm:GetParameter` on that one parameter. With `-c llm_provider=bedrock`: inference profile `us.anthropic.claude-opus-5-5`, `bedrock:InvokeModel` on Opus 5.5/4.8 only. Writes only `reports/` in S3. Reads the stats key (`/drivewise/stats-key`) to put the stats page link in each email. Alarm `ReportErrors`. |
 | `Dashboard` (`DriveWise`) | Alarms, queue/DLQ depth, per-Lambda invocations/errors/duration, Logs Insights tables (ingest results, baseline runs, reports and who wrote them, errors). Free: AWS metrics + log queries only, no custom metrics (ADR 0007). URL in the `DashboardUrl` output. |
+| `StatsFn` + Function URL | Python 3.13, arm64, 256 MB, 15 s. The phone stats page (ADR 0008): charts per metric with the normal band, flags and the latest report. Code is `lambdas/stats/` plus a copy of `lambdas/baseline/baseline.py`. Auth: the `?k=` key must match SSM `/drivewise/stats-key`, otherwise 404 before any read. Read-only: DynamoDB `Query`, list `raw/` and `reports/`, read `reports/*`. URL in the `StatsFunctionUrl` output. |
 | `ReportsTopic` | SNS topic for health reports (email via `-c alert_email=` or `-c report_email=`). |
 
 Bundling runs `pip install` locally (no Docker, which CloudShell lacks) and
@@ -45,6 +46,7 @@ cdk deploy                               # or: cdk deploy -c alert_email=you@exa
 ./smoke_test.sh --dlq   # also: a broken CSV must reach the DLQ (~20 min)
 ./run_baseline.sh mazda6   # run the baseline now and show the saved results
 ./run_report.sh mazda6 --claude   # send a report now; --claude forces a Claude call
+./stats_url.sh            # print the private stats page link (creates the key the first time)
 ```
 
 Claude key (one time, default provider): store your Anthropic API key in SSM. Never commit it or paste it anywhere else:
@@ -54,7 +56,13 @@ With `alert_email` (or `report_email`), AWS sends a confirmation email; click it
 be delivered. Replay dead-lettered files after a fix with "Start DLQ redrive"
 in the SQS console.
 
+Stats page: run `./stats_url.sh`, open the link on your phone and "Add to Home Screen".
+Anyone with the link can see the page; `./stats_url.sh --rotate` replaces the key
+(old links stop working within ~5 minutes).
+
 Out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* cdk.out`.
+pip "Invalid cross-device link" while bundling also means home is full; build in /tmp
+instead with `alias cdk='cdk -o /tmp/cdk.out'` in ~/.bashrc.
 Stack "does not exist": the CLI uses the console's region; the stack lives in
 us-west-2 (`export AWS_REGION=us-west-2`).
 

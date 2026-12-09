@@ -16,6 +16,8 @@ call Claude even when nothing is flagged (to test the model path).
      raw rule results (report.fallback_report).
   5. Save the report to S3 (reports/vehicle_id=<id>/...), email it via SNS,
      then record this run's flags in REPORT#state for the next comparison.
+     The email ends with a link to the stats page (ADR 0008) when STATS_URL
+     is set; if the link can't be built, the email goes out without it.
 
 Provider (LLM_PROVIDER, set by the stack; ADR 0006):
   anthropic  Anthropic API. The key is read from SSM Parameter Store
@@ -28,6 +30,7 @@ Provider (LLM_PROVIDER, set by the stack; ADR 0006):
 import json
 import os
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 import anthropic
 
@@ -107,6 +110,24 @@ def explain(claude, vehicle_id, results):
         return rp.fallback_report(results, "unreadable model output"), "rules"
 
 
+def stats_link(vehicle_id, ssm=None):
+    """Private link to the stats page, or None. Read fresh each time (one
+    report a night at most), so a rotated key is picked up right away. Never
+    raises: a missing link must not stop the report."""
+    url, param = os.environ.get("STATS_URL"), os.environ.get("STATS_KEY_PARAM")
+    if not url or not param:
+        return None
+    try:
+        if ssm is None:
+            import boto3
+            ssm = boto3.client("ssm")
+        key = ssm.get_parameter(Name=param, WithDecryption=True)["Parameter"]["Value"]
+    except Exception as e:  # e.g. ParameterNotFound before stats_url.sh has run
+        print(json.dumps({"stats_link_error": type(e).__name__}))
+        return None
+    return f"{url}?{urlencode({'k': key, 'v': vehicle_id})}"
+
+
 def _event_time(event, now):
     if now:
         return now
@@ -115,7 +136,7 @@ def _event_time(event, now):
     return datetime.now(timezone.utc)
 
 
-def handler(event, context=None, table=None, s3=None, sns=None, claude=None, now=None):
+def handler(event, context=None, table=None, s3=None, sns=None, claude=None, now=None, ssm=None):
     if table is None or s3 is None or sns is None:
         import boto3
         table = table or boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
@@ -150,7 +171,8 @@ def handler(event, context=None, table=None, s3=None, sns=None, claude=None, now
 
         day = when.strftime("%Y-%m-%d")
         kind = "digest" if digest else "alert"
-        subject, body = rp.render_email(vehicle_id, report, level, kind, day)
+        subject, body = rp.render_email(vehicle_id, report, level, kind, day,
+                                        stats_link(vehicle_id, ssm))
         key = f"reports/vehicle_id={vehicle_id}/{day}_{kind}.json"
         s3.put_object(Bucket=os.environ["REPORT_BUCKET"], Key=key, ContentType="application/json",
                       Body=json.dumps({"vehicle": vehicle_id, "day": day, "kind": kind,

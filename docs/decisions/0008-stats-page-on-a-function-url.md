@@ -1,0 +1,93 @@
+# 0008: Phone stats page on a Lambda Function URL
+
+Status: accepted (2026-12-07)
+
+## Context
+The reports (ADR 0006) tell me when something changes, but I also want to look
+at the numbers myself: is coolant steady, where is the fuel trim sitting, is
+the battery ageing? People read trends from charts, not tables. Requirements:
+- **One tap from my phone.** No console, no CloudShell, no link that expires
+  after an hour. If it takes effort I won't look.
+- **Engine and electrical health first.** Fuel economy is out of scope.
+- **Cost stays near zero.** The $10/month budget and no hourly resources still
+  apply, and ADR 0007 already rejected custom CloudWatch metrics (~$4/month).
+- **It's my data.** It's sensor averages only (no VIN, no GPS), but it
+  shouldn't be open to anyone who finds the URL.
+
+## Decision
+A fourth Lambda, `StatsFn` (`lambdas/stats/`), behind a **Lambda Function URL**:
+
+```
+phone bookmark --HTTPS GET ?k=<key>--> Function URL --> StatsFn
+StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any read
+        --> DynamoDB Query: TRIP#, BASE#, GSI1 summaries
+        --> S3: newest reports/vehicle_id=<id>/*.json
+        --> one HTML page (inline SVG charts, no JavaScript)
+```
+
+1. **What's on the page.** The latest report (headline, findings, who wrote
+   it), then one chart per monitored metric (fuel trim at cruise, highway and
+   idle, coolant, charging voltage, battery resistance and state of charge).
+   After those come context charts the rules don't judge (oil, intake and
+   outside temperature). Ranges are 30 / 90 days, 1 year, or all.
+2. **The charts show what the rules judged.** Each dot is one trip, computed by
+   `baseline.trip_points` itself (the file is copied into the bundle). The
+   shaded band is the current normal range (baseline ± threshold), dots
+   outside it are red, and each card has the rules' status: normal, flagged
+   (and why), or still learning.
+3. **Built live per request.** Nothing is pre-generated or stored, so the page
+   is always current and there's no extra pipeline step. A page view costs a
+   handful of DynamoDB queries and one S3 read.
+4. **Access: a secret key in the URL.** I create a 48-hex-character random
+   key by hand (`infra/stats_url.sh`) as an SSM SecureString, the same way as
+   the Anthropic key, so it is never in the repo or the template. The Lambda
+   compares it in constant time and returns a plain 404 for anything else,
+   before touching any data. An unset or short key never opens the page.
+5. **Linked from every report email.** The report Lambda reads the same key
+   (`ssm:GetParameter` on that one parameter) and ends the email with the
+   link. If the key is missing, the email goes out without it.
+6. **Plain HTML + SVG, strict headers.** There's no JavaScript and no external
+   requests. The page is sent with `Content-Security-Policy: default-src 'none'`,
+   `Referrer-Policy: no-referrer` (the key is in the URL), `no-store` and
+   `noindex`. All text, including Claude's, is HTML-escaped.
+
+## Why
+- **Function URL rather than API Gateway or CloudFront:** it's free (billed as
+  ordinary Lambda calls), needs no extra resources, and HTTPS is included. API
+  Gateway would add per-request cost for nothing I need here.
+- **Live HTML rather than a static file in S3:** a static page would need a
+  public bucket or CloudFront, or a presigned URL that expires. Generating
+  per request also means nothing goes stale.
+- **A key in the URL rather than Cognito or IAM auth:** IAM auth needs signed
+  requests, which a phone browser can't send. Cognito means a user pool,
+  hosted login and token handling, all for one user. A long random key is
+  effectively a password that lives in the bookmark. The tradeoff is below.
+- **SVG drawn in Python rather than a chart library:** no CDN dependency, no
+  JavaScript to secure, and it's tested like the rest of the code.
+  On a computer, hovering a dot shows its date and value. On any screen, a "data"
+  section on each card lists the values as a table.
+- **Reusing `baseline.py`:** if the chart and the rules computed the points
+  differently, the page could show something the rules never saw.
+
+## Tradeoffs and open questions
+- **Anyone with the link can see the page.** The link can leak through a
+  forwarded message, browser sync or a screenshot. What it exposes is
+  per-trip sensor averages and the report text, no identity or location.
+  `./stats_url.sh --rotate` invalidates it within 5 minutes (the Lambda caches
+  the key that long). If the page ever shows something sensitive, move to
+  Cognito.
+- **The link is in every report email**, so forwarding a report shares the
+  page too. That's acceptable for my own inbox, and rotating the key kills
+  old links (new emails pick up the new key right away).
+- **Key in the query string.** Function URLs don't write access logs by
+  default and the Lambda never prints the key, so it shouldn't end up in
+  CloudWatch. Browsers do keep it in history.
+- **Abuse.** Wrong-key requests return before any read, so the cost of someone
+  hammering the URL is Lambda calls only (1M free per month). I didn't set
+  reserved concurrency as a cap, because on a small account it can fail to
+  deploy (Lambda needs 10 unreserved). Revisit if the budget alarm ever fires.
+- **The normal band is today's baseline**, drawn across the whole range. Older
+  trips were judged against the baseline at the time, which isn't stored. It
+  answers "how does this compare to normal now", which is the useful question.
+- **No alarm on StatsFn.** If it fails I'll notice when I open it, and its
+  errors appear in the dashboard's error table.

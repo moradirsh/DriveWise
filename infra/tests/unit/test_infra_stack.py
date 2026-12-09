@@ -300,15 +300,19 @@ def test_report_permissions_anthropic(template):
     actions = _report_common_checks(sts)
     assert not any(a.startswith("bedrock") for a in actions)
     ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
-    assert len(ssm) == 1 and _actions(ssm[0]) == ["ssm:GetParameter"]
-    assert "parameter/drivewise/anthropic-api-key" in str(ssm[0]["Resource"])
-    assert "*" not in str(ssm[0]["Resource"]).split("parameter/")[-1]
+    assert all(_actions(st) == ["ssm:GetParameter"] for st in ssm)
+    resources = sorted(str(st["Resource"]) for st in ssm)
+    assert len(resources) == 2  # the API key + the stats page key (for the email link)
+    assert "parameter/drivewise/anthropic-api-key" in resources[0]
+    assert "parameter/drivewise/stats-key" in resources[1]
+    assert not any("*" in r.split("parameter/")[-1] for r in resources)
 
 
 def test_report_permissions_bedrock():
     sts = _policy_statements(_stack(llm_provider="bedrock"), "ReportFn")
     actions = _report_common_checks(sts)
-    assert not any(a.startswith("ssm:") for a in actions)
+    ssm = [str(st["Resource"]) for st in sts if any(a.startswith("ssm:") for a in _actions(st))]
+    assert len(ssm) == 1 and "parameter/drivewise/stats-key" in ssm[0]  # no API key on Bedrock
     bedrock = [st for st in sts if any(a.startswith("bedrock") for a in _actions(st))]
     assert [_actions(st) for st in bedrock] == [["bedrock:InvokeModel"]]
     res = str(bedrock[0]["Resource"])
@@ -366,3 +370,40 @@ def test_dashboard_rows_fit_the_24_column_grid(template):
     ws = [int(w) for w in re.findall(r'\\"width\\":(\d+)', body)]
     assert xs and len(xs) == len(ws)
     assert all(x + w <= 24 for x, w in zip(xs, ws))
+
+
+# --- Stats page (ADR 0008) ---
+
+def test_stats_lambda_config(template):
+    p = _fn(template, "StatsFn")["Properties"]
+    assert p["Runtime"] == "python3.13" and p["Architectures"] == ["arm64"]
+    assert p["Timeout"] <= 30
+    env = p["Environment"]["Variables"]
+    assert env["STATS_KEY_PARAM"] == "/drivewise/stats-key"
+    assert set(env) == {"TABLE_NAME", "DATA_BUCKET", "STATS_KEY_PARAM"}
+
+
+def test_stats_has_one_function_url_without_iam_auth(template):
+    # the key in the URL is the auth (checked in code before any read)
+    template.resource_count_is("AWS::Lambda::Url", 1)
+    template.has_resource_properties("AWS::Lambda::Url", {"AuthType": "NONE"})
+
+
+def test_stats_permissions_are_read_only_and_scoped(template):
+    sts = _policy_statements(template, "StatsFn")
+    actions = {a for st in sts for a in _actions(st)}
+    assert {a for a in actions if a.startswith("dynamodb:")} == {"dynamodb:Query"}
+    assert not any(a.startswith(("s3:Put", "s3:Delete", "dynamodb:Put", "dynamodb:Batch",
+                                 "dynamodb:Delete", "dynamodb:Update", "sns:", "bedrock"))
+                   for a in actions)
+    get = [st for st in sts if "s3:GetObject" in _actions(st)]
+    assert len(get) == 1 and "/reports/*" in str(get[0]["Resource"])  # never raw/ CSVs
+    lst = [st for st in sts if "s3:ListBucket" in _actions(st)]
+    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*"]}}
+    ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
+    assert len(ssm) == 1 and "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])
+    assert "anthropic-api-key" not in str(sts)  # the page can't read the model key
+
+
+def test_stats_url_is_an_output(template):
+    assert "StatsFunctionUrl" in template.to_json()["Outputs"]

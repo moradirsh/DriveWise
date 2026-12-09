@@ -164,7 +164,7 @@ def fallback_report(results, reason):
             "data_notes": f"Automatic explanation unavailable ({reason}); these are the raw rule results."}
 
 
-def render_email(vehicle_id, report, level, kind, day):
+def render_email(vehicle_id, report, level, kind, day, stats_link=None):
     title = {"get_it_checked": "worth getting checked", "keep_an_eye": "keep an eye on",
              "info": "one odd trip", "all_good": "all normal"}[level]
     lines = [report["headline"], ""]
@@ -175,6 +175,8 @@ def render_email(vehicle_id, report, level, kind, day):
         lines += [f"  Next check: {f['next_check']}", ""]
     if report.get("data_notes"):
         lines += ["Data notes: " + report["data_notes"], ""]
+    if stats_link:
+        lines += ["Charts for every metric: " + stats_link, ""]
     lines.append("Flags come from fixed rules (docs/decisions/0005); the wording is written by Claude.")
     subject = f"DriveWise {vehicle_id} {kind} {day}: {title}"
     return subject[:100], "\n".join(lines)

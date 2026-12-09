@@ -56,6 +56,8 @@ then activate the venv; if `node --version` says v20, `deactivate; nvm use 22; h
 Keep the CDK venv out of home: `python3 -m venv /tmp/cdkvenv && source /tmp/cdkvenv/bin/activate &&
 pip install --no-cache-dir -r ~/DriveWise/infra/requirements.txt` (redo after CloudShell restarts).
 If out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* infra/cdk.out`.
+pip "Invalid cross-device link" + a copytree error while bundling = home is full (report bundle ~85 MB
+per copy). Fix (2026-12-07): `alias cdk='cdk -o /tmp/cdk.out'` in ~/.bashrc, so CDK builds in /tmp.
 Shortcut: `cdkenv` (a function in CloudShell's ~/.bashrc, added 2026-12-05) recreates /tmp/cdkvenv if
 CloudShell wiped /tmp, activates it and cd's to ~/DriveWise/infra. New tabs load it automatically.
 CloudShell's CLI region = the console's region; the stack is in us-west-2 (smoke_test.sh pins it).
@@ -115,6 +117,8 @@ Next (roadmap revised 2026-11-14):
    SecureString `/drivewise/anthropic-api-key`, created by hand, IAM ssm:GetParameter on that one
    parameter, server-side refusal fallback `fallbacks: "default"`); `-c llm_provider=bedrock` restores
    the Bedrock path. Owner has $20 Anthropic API credit. ADR 0006 update section.
+   Verified 2026-12-07: `run_report.sh mazda6 --claude` -> written_by `claude-opus-5-5`, digest
+   all_good, email received. Still never run on a real flag (the car has none).
 6. CloudWatch dashboard/alarms; load and failure tests; fill in README (cost, results, lessons).
    2026-12-05: README rewritten (architecture, results, cost estimates, lessons); owner to verify
    cost numbers and reword lessons in own voice. Cost Explorer has no data yet: around early January
@@ -123,5 +127,29 @@ Next (roadmap revised 2026-11-14):
    tables only, no custom metrics/metric filters. Deployed 2026-12-05. Bedrock: AWS support case opened
    (every Claude model 403 "not available for this account"; account is a few months old);
    reports run as rules-only fallback until access is granted. Remaining in step 6: README cost/results.
+6b. 2026-12-07: phone stats page (ADR 0008). StatsFn behind a Lambda Function URL (auth NONE), key in
+   SSM SecureString `/drivewise/stats-key` (created by `infra/stats_url.sh`, which prints the bookmark
+   link; `--rotate` replaces it). Plain HTML + inline SVG, no JS, strict CSP. Reuses baseline.py
+   (copied into the bundle; custom asset hash covers it). Owner chose engine/electrical health over
+   fuel economy (not wanted). 2026-12-08: report emails end with the stats link (report Lambda gets
+   ssm:GetParameter on the stats key; email still sent if the key is missing).
+   NOT DEPLOYED YET as of 2026-12-07 (code + tests done, uncommitted). Next session starts here:
+   deploy, `./stats_url.sh`, open on the phone, check the charts against real data (axis scaling,
+   idle LTFT, battery cards), fix whatever looks off.
+   Ideas queued (2026-12-07, owner to pick):
+   - NEXT (owner chose 2026-12-08): upload from the phone. Car Scanner exports a vertical CSV into a
+     folder in the iPhone Files app. Plan: "Upload" button on the stats page -> presigned S3 POST
+     (browser uploads straight to S3, no 6 MB Lambda limit), scoped to one prefix, .csv, size cap,
+     ~15 min. Open points: drive date (ingest reads it from the date= folder; upload to inbox/ and
+     take the date from the filename, as upload_drives.sh does), and a separate upload key, since a
+     leaked link could then add junk (-> DLQ alarm). CSP form-action must allow the bucket URL.
+   - Fire drill: a synthetic vehicle (e.g. `drill`) with an injected LTFT drift, run baseline +
+     report end to end, so Claude writes a real finding once (nothing real has been flagged yet).
+     Delete its data after. Good portfolio evidence.
+   - Baseline history: baseline overwrites BASE# nightly, so past normal bands and "flag first seen"
+     are lost. A small BASEHIST#<date> item per metric would let the page show how normal moved.
+   - Winter watch: first cold months may shift coolant/LTFT; check for false flags before trusting
+     the thresholds (REFERENCE_MAX=30 should adapt within ~3 weeks).
+   - Cleanup: lambdas/detect/ is empty; aggregate.py is unused by the pipeline.
 7. A30M ingest mapping, maybe?? depends we'll have to see data metrics and other factors that can 
    be extracted from it. 

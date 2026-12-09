@@ -222,3 +222,48 @@ def test_api_key_comes_from_ssm_once_and_decrypted(monkeypatch):
     h.make_claude(ssm=ssm)
     assert ssm.calls == [("/drivewise/anthropic-api-key", True)]  # cached after first read
     assert isinstance(c1, anthropic.Anthropic) and c1.api_key == "sk-test"
+
+
+# --- link to the stats page (ADR 0008) ---
+
+class FakeStatsSSM:
+    def __init__(self, fail=False):
+        self.fail, self.calls = fail, 0
+
+    def get_parameter(self, Name, WithDecryption):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("ParameterNotFound")
+        assert Name == "/drivewise/stats-key" and WithDecryption
+        return {"Parameter": {"Value": "abc123"}}
+
+
+def _send_with(monkeypatch, ssm):
+    monkeypatch.setenv("STATS_URL", "https://x.lambda-url.us-west-2.on.aws/")
+    monkeypatch.setenv("STATS_KEY_PARAM", "/drivewise/stats-key")
+    t, s3, sns = FakeTable(SHIFT, []), Recorder(), Recorder()
+    out = h.handler({"detail": {"vehicle": "car"}}, table=t, s3=s3, sns=sns,
+                    claude=FakeClaude(GOOD), now=MONDAY, ssm=ssm)
+    return out, sns.calls
+
+
+def _email_body(sns_calls):
+    return str(sns_calls)
+
+
+def test_email_links_to_the_stats_page(monkeypatch):
+    out, sns = _send_with(monkeypatch, FakeStatsSSM())
+    assert out["status"] == "sent"
+    assert "https://x.lambda-url.us-west-2.on.aws/?k=abc123&v=car" in _email_body(sns)
+
+
+def test_email_still_goes_out_when_the_link_fails(monkeypatch):
+    out, sns = _send_with(monkeypatch, FakeStatsSSM(fail=True))
+    assert out["status"] == "sent" and sns
+    assert "lambda-url" not in _email_body(sns)
+
+
+def test_no_link_when_stats_page_not_configured():
+    out, _, _, sns = run(SHIFT, state=[])  # STATS_URL unset
+    assert out["status"] == "sent"
+    assert "Charts for every metric" not in str(sns)

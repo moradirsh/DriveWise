@@ -16,7 +16,7 @@ FN=$(aws cloudformation describe-stacks --stack-name DriveWiseStack \
 RESP=$(mktemp)
 aws lambda invoke --function-name "$FN" --cli-binary-format raw-in-base64-out \
   --payload "{\"vehicle_id\": \"$VEHICLE\", \"digest\": true, \"force\": true, \"use_claude\": $USE_CLAUDE}" \
-  "$RESP" --query FunctionError --output text
+  "$RESP" --query FunctionError --output text | grep -v "^None$" || true
 python3 -m json.tool "$RESP"
 rm -f "$RESP"
 echo "written_by = the model id means Claude wrote it; \"rules\" means the fallback ran (check the ReportLogs)."

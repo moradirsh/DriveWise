@@ -8,6 +8,8 @@ Step 5: the baseline announces itself on EventBridge; a report Lambda has
 Claude (Bedrock) explain new flags and emails them via SNS (ADR 0006).
 Step 6: one CloudWatch dashboard (ADR 0007), built only from free AWS
 metrics and log queries, so it adds no custom-metric cost.
+Stats page: a Lambda Function URL serving phone-friendly charts of the car's
+data, protected by a secret key in SSM (ADR 0008).
 See docs/decisions/0001 (S3 + DynamoDB), 0003 (key design), 0004 (queue + DLQ).
 Everything here is pay-per-use; nothing bills by the hour while idle.
 
@@ -15,6 +17,7 @@ Optional: `cdk deploy -c alert_email=you@example.com` emails failure alarms and
 health reports (confirm each subscription email AWS sends); `-c report_email=...`
 sends reports to a different address. Kept out of the repo on purpose.
 """
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -22,6 +25,7 @@ from pathlib import Path
 
 import jsii
 from aws_cdk import (
+    AssetHashType,
     BundlingOptions,
     CfnOutput,
     DockerImage,
@@ -50,6 +54,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INGEST_SRC = REPO_ROOT / "lambdas" / "ingest"
 BASELINE_SRC = REPO_ROOT / "lambdas" / "baseline"
 REPORT_SRC = REPO_ROOT / "lambdas" / "report"
+STATS_SRC = REPO_ROOT / "lambdas" / "stats"
+# Secret part of the stats page URL. Created by hand (infra/stats_url.sh), like the API key.
+STATS_KEY_PARAM = "/drivewise/stats-key"
 REPORT_PREFIX = "reports/"
 # US cross-region inference profiles (bedrock-runtime). Fallback is used only
 # when Opus 5.5 declines a request (ADR 0006).
@@ -76,13 +83,14 @@ class _LocalPipBundler:
     the runtime even when built on Windows or a different Python.
     """
 
-    def __init__(self, src: Path):
+    def __init__(self, src: Path, extra_files=()):
         self.src = src
+        self.extra_files = list(extra_files)
 
     def try_bundle(self, output_dir: str, *_options, **_kw) -> bool:
         # jsii passes the BundlingOptions struct positionally; we don't need it.
         out = Path(output_dir)
-        for f in self.src.glob("*.py"):
+        for f in [*self.src.glob("*.py"), *self.extra_files]:
             shutil.copy2(f, out / f.name)
         req = self.src / "requirements.txt"
         if req.exists():
@@ -98,14 +106,25 @@ class _LocalPipBundler:
         return True
 
 
-def _python_code(src: Path) -> lambda_.Code:
+def _python_code(src: Path, extra_files=()) -> lambda_.Code:
+    """extra_files: modules shared from another Lambda folder (copied in).
+    Their content goes into the asset hash, so editing one redeploys this
+    Lambda too (the default hash only looks at src)."""
+    hash_kw = {}
+    if extra_files:
+        h = hashlib.sha256()
+        for f in sorted([*src.glob("*.py"), src / "requirements.txt", *extra_files]):
+            if f.exists():
+                h.update(f.name.encode() + f.read_bytes())
+        hash_kw = {"asset_hash_type": AssetHashType.CUSTOM, "asset_hash": h.hexdigest()}
     return lambda_.Code.from_asset(
         str(src),
         exclude=["__pycache__", "*.pyc"],
         bundling=BundlingOptions(
             image=DockerImage.from_registry("unused-local-bundling-only"),
-            local=_LocalPipBundler(src),
+            local=_LocalPipBundler(src, extra_files),
         ),
+        **hash_kw,
     )
 
 
@@ -357,6 +376,54 @@ class InfraStack(Stack):
         if report_email:
             reports_topic.add_subscription(subs.EmailSubscription(report_email))
 
+        # --- Stats page (ADR 0008): charts on the phone, one bookmark ---
+        stats_logs = logs.LogGroup(
+            self, "StatsLogs",
+            retention=logs.RetentionDays.TWO_WEEKS,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        stats_fn = lambda_.Function(
+            self, "StatsFn",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="handler.handler",
+            # baseline.py is copied in, so the charts use the exact trip values the rules judge.
+            code=_python_code(STATS_SRC, extra_files=[BASELINE_SRC / "baseline.py"]),
+            memory_size=256,
+            timeout=Duration.seconds(15),
+            environment={"TABLE_NAME": table.table_name, "DATA_BUCKET": raw_bucket.bucket_name,
+                         "STATS_KEY_PARAM": STATS_KEY_PARAM},
+            log_group=stats_logs,
+        )
+        # Read-only: Query trips/summaries/BASE# (table + GSI1), list vehicle
+        # folders and reports, read report JSON. It cannot read the raw CSVs.
+        table.grant(stats_fn, "dynamodb:Query")
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:ListBucket"],
+            resources=[raw_bucket.bucket_arn],
+            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{REPORT_PREFIX}*"]}},
+        ))
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[raw_bucket.arn_for_objects(f"{REPORT_PREFIX}*")],
+        ))
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ssm:GetParameter"],
+            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{STATS_KEY_PARAM}"],
+        ))
+        # Public HTTPS endpoint, free (billed as normal Lambda calls). Auth is
+        # the key in the URL, checked before any read; see ADR 0008 for why
+        # this and not IAM/Cognito.
+        stats_url = stats_fn.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
+
+        # Report emails end with a link to the page, so it's one tap from the inbox.
+        report_fn.add_environment("STATS_URL", stats_url.url)
+        report_fn.add_environment("STATS_KEY_PARAM", STATS_KEY_PARAM)
+        report_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["ssm:GetParameter"],
+            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{STATS_KEY_PARAM}"],
+        ))
+
         # --- Step 6: dashboard (ADR 0007) ---
         # Only metrics AWS publishes anyway + Logs Insights queries over the
         # JSON lines the Lambdas already print. No custom metrics or metric
@@ -383,7 +450,7 @@ class InfraStack(Stack):
                 width=24, height=2,
                 markdown=("# DriveWise pipeline\n"
                           "Upload -> S3 -> SQS -> ingest -> DynamoDB; nightly baseline (11:00 UTC) -> "
-                          "report (Claude on Bedrock) -> email. Red alarm = something needs a look. "
+                          "report (Claude) -> email. Red alarm = something needs a look. "
                           "Design: docs/decisions/0001-0007."),
             ),
         )
@@ -448,7 +515,7 @@ class InfraStack(Stack):
             cloudwatch.LogQueryWidget(
                 title="Errors and model fallbacks (all Lambdas)", width=16, height=6,
                 log_group_names=[ingest_logs.log_group_name, baseline_logs.log_group_name,
-                                 report_logs.log_group_name],
+                                 report_logs.log_group_name, stats_logs.log_group_name],
                 view=cloudwatch.LogQueryVisualizationType.TABLE,
                 query_lines=[
                     "filter @message like /\"status\": \"failed\"|claude_error|claude_stop"
@@ -475,6 +542,7 @@ class InfraStack(Stack):
         CfnOutput(self, "BaselineLogGroupName", value=baseline_logs.log_group_name)
         CfnOutput(self, "ReportFunctionName", value=report_fn.function_name)
         CfnOutput(self, "ReportLogGroupName", value=report_logs.log_group_name)
+        CfnOutput(self, "StatsFunctionUrl", value=stats_url.url)  # add ?k=<key>: infra/stats_url.sh
         CfnOutput(self, "DashboardUrl",
                   value=f"https://{self.region}.console.aws.amazon.com/cloudwatch/home"
                         f"?region={self.region}#dashboards/dashboard/{dashboard.dashboard_name}")

@@ -1,0 +1,286 @@
+# Builds the phone stats page: one chart per engine metric, the car's normal band, flags, and the latest report.
+"""Stats page (ADR 0008). Pure functions, no AWS: the Lambda passes in the
+DynamoDB items and the latest report, and gets back one HTML page.
+
+Each chart plots the same one-point-per-trip values the baseline rules use
+(baseline.trip_points), so what you see is exactly what the rules judged:
+  - dots: one per trip (that trip's median in the window)
+  - shaded band: the current normal range (baseline median +/- threshold)
+  - dashed lines: fixed limits (for example coolant 105 C)
+  - status chip: ok / flagged (with the flag types) / still learning
+
+The page is plain HTML + inline SVG: no JavaScript, no external requests,
+so it loads fast on a phone and can run under a strict Content-Security-Policy.
+"""
+from datetime import datetime, timedelta, timezone
+from html import escape
+
+try:
+    import baseline as bl
+except ImportError:  # running from repo root (tests)
+    from lambdas.baseline import baseline as bl
+
+RANGES = {"30": ("30 days", 30), "90": ("90 days", 90), "365": ("1 year", 365), "all": ("All", None)}
+DEFAULT_RANGE = "90"
+
+TITLES = {
+    "ltft_b1_pct@warm_cruise": "Long-term fuel trim, cruise",
+    "ltft_b1_pct@warm_highway": "Long-term fuel trim, highway",
+    "ltft_b1_pct@warm_idle": "Long-term fuel trim, idle",
+    "coolant_temp_c@warm_cruise": "Coolant temperature, cruise",
+    "ctrl_module_v@all": "Charging voltage",
+    "battery_resistance_mohm@all": "Battery internal resistance",
+    "battery_soc_pct@all": "Battery state of charge",
+    "oil_temp_c@warm_cruise": "Oil temperature, cruise",
+    "intake_air_temp_c@warm_cruise": "Intake air temperature, cruise",
+    "ambient_temp_c@all": "Outside temperature",
+}
+
+# Not judged by the rules, shown for context (for example, a hot day explains
+# a warmer intake). Same trip-median method, no band.
+CONTEXT = [
+    bl.Metric("oil_temp_c", "warm_cruise", floor=0,
+              why="Engine oil temperature at steady cruise. Not monitored by the rules."),
+    bl.Metric("intake_air_temp_c", "warm_cruise", floor=0,
+              why="Air temperature entering the engine. Follows the weather and traffic."),
+    bl.Metric("ambient_temp_c", "all", floor=0,
+              why="Outside temperature, for context: cold weather shifts temperatures and trims."),
+]
+
+CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT})
+
+UNIT_LABEL = {"degC": "°C", "%": "%", "V": "V", "mOhm": "mΩ"}
+
+# Chart geometry (SVG user units; the SVG scales to the card width).
+W, H = 360, 170
+ML, MR, MT, MB = 40, 12, 10, 24
+
+
+def _parse(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def _fmt(v):
+    if float(v).is_integer() or abs(v) >= 100:
+        return f"{v:.0f}"
+    return f"{v:.1f}"
+
+
+def _nice_ticks(lo, hi, n=4):
+    """About n round-number ticks covering lo..hi."""
+    span = hi - lo
+    step = 100
+    for candidate in (0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100):
+        if candidate * (n - 1) >= span:
+            step = candidate
+            break
+    first = (lo // step) * step
+    ticks, t = [], first
+    while t <= hi + 1e-9:
+        if t >= lo - 1e-9:
+            ticks.append(round(t, 6))
+        t += step
+    return ticks
+
+
+def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label=""):
+    """points = [(datetime, value)], oldest first. band = (low, high, center) or None."""
+    if not points:
+        return '<p class="empty">No trips with enough data in this range.</p>'
+    values = [v for _, v in points]
+    lo, hi = min(values), max(values)
+    if band:
+        lo, hi = min(lo, band[0]), max(hi, band[1])
+    span = max(hi - lo, 1.0)
+    for lim in limits:
+        # Only stretch the axis to a limit that is close to the data; a
+        # far-away limit would flatten the data into a line. (The card's
+        # text still states every limit.)
+        if lim is not None and min(abs(lim - lo), abs(lim - hi)) <= span / 2:
+            lo, hi = min(lo, lim), max(hi, lim)
+    pad = max((hi - lo) * 0.12, 0.5)
+    lo, hi = lo - pad, hi + pad
+
+    span_s = max((t1 - t0).total_seconds(), 1)
+
+    def x(t):
+        return ML + (W - ML - MR) * (t - t0).total_seconds() / span_s
+
+    def y(v):
+        return MT + (H - MT - MB) * (hi - v) / (hi - lo)
+
+    parts = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(label)}">']
+    for tick in _nice_ticks(lo, hi):
+        parts.append(f'<line class="grid" x1="{ML}" x2="{W - MR}" y1="{y(tick):.1f}" y2="{y(tick):.1f}"/>'
+                     f'<text class="tick" x="{ML - 6}" y="{y(tick) + 4:.1f}" text-anchor="end">{_fmt(tick)}</text>')
+    parts.append(f'<text class="tick" x="{ML}" y="{H - 6}">{t0:%b %d}</text>'
+                 f'<text class="tick" x="{W - MR}" y="{H - 6}" text-anchor="end">{t1:%b %d}</text>')
+    if band:
+        b_lo, b_hi, center = band
+        parts.append(f'<rect class="band" x="{ML}" y="{y(b_hi):.1f}" width="{W - ML - MR}" '
+                     f'height="{max(y(b_lo) - y(b_hi), 1):.1f}"/>'
+                     f'<line class="center" x1="{ML}" x2="{W - MR}" y1="{y(center):.1f}" y2="{y(center):.1f}"/>')
+    for lim in limits:
+        if lim is not None and lo <= lim <= hi:
+            parts.append(f'<line class="limit" x1="{ML}" x2="{W - MR}" y1="{y(lim):.1f}" y2="{y(lim):.1f}"/>'
+                         f'<text class="tick" x="{W - MR - 2}" y="{y(lim) - 4:.1f}" text-anchor="end">'
+                         f'limit {_fmt(lim)}</text>')
+    if len(points) > 1:
+        path = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in points)
+        parts.append(f'<polyline class="line" points="{path}"/>')
+    for i, (t, v) in enumerate(points):
+        outside = band and not (band[0] <= v <= band[1])
+        cls = "dot out" if outside else "dot"
+        r = 5 if i == len(points) - 1 else 4
+        parts.append(f'<circle class="{cls}" cx="{x(t):.1f}" cy="{y(v):.1f}" r="{r}">'
+                     f'<title>{t:%b %d %H:%M} UTC: {_fmt(v)} {escape(unit)}</title></circle>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _units(summaries):
+    out = {}
+    for s in summaries:
+        if s.get("parameter") and s.get("unit"):
+            out.setdefault(s["parameter"], UNIT_LABEL.get(s["unit"], s["unit"]))
+    return out
+
+
+def _status_chip(base, n_points):
+    status = (base or {}).get("status")
+    if status == "flagged":
+        kinds = ", ".join(f["type"].replace("_", " ") for f in base.get("flags", []))
+        return f'<span class="chip bad">⚠ Flagged: {escape(kinds)}</span>'
+    if status == "ok":
+        return '<span class="chip ok">✓ Normal</span>'
+    if status == "insufficient_data":
+        return f'<span class="chip info">… Learning ({n_points}/{bl.MIN_TRIPS + bl.RECENT_TRIPS} trips)</span>'
+    return '<span class="chip info">No data yet</span>'
+
+
+def _card(metric, points, base, unit, t0, t1, monitored):
+    title = TITLES.get(metric.name, metric.name)
+    band, facts = None, []
+    b = (base or {}).get("baseline")
+    if monitored and b:
+        center, thr = float(b["median"]), float(b["threshold"])
+        band = (center - thr, center + thr, center)
+        facts.append(f"Normal {_fmt(center)} ± {_fmt(thr)} {unit}")
+    if points:
+        facts.append(f"Latest {_fmt(points[-1][1])} {unit}")
+    if base and base.get("trend_per_30d") is not None:
+        facts.append(f"Trend {float(base['trend_per_30d']):+.1f} {unit} / 30 days")
+    limits = (metric.low, metric.high) if monitored else (None, None)
+    if any(lim is not None for lim in limits):
+        lo_txt = f"{_fmt(metric.low)}" if metric.low is not None else ""
+        hi_txt = f"{_fmt(metric.high)}" if metric.high is not None else ""
+        facts.append(f"Limits {lo_txt} to {hi_txt} {unit}" if lo_txt and hi_txt
+                     else f"Limit {'≥ ' + lo_txt if lo_txt else '≤ ' + hi_txt} {unit}")
+    chip = _status_chip(base, len(points)) if monitored else '<span class="chip info">Context</span>'
+    rows = "".join(f"<tr><td>{t:%Y-%m-%d %H:%M}</td><td>{_fmt(v)} {escape(unit)}</td></tr>"
+                   for t, v in reversed(points))
+    return (f'<section class="card"><div class="head"><h2>{escape(title)}</h2>{chip}</div>'
+            f'<p class="facts">{escape(" · ".join(facts))}</p>'
+            f'{svg_chart(points, t0, t1, band, limits, unit, title)}'
+            f'<details><summary>What is this? / data</summary><p>{escape(metric.why)}</p>'
+            f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></details></section>')
+
+
+def _report_block(report):
+    if not report:
+        return '<section class="card"><h2>Latest report</h2><p>No report yet.</p></section>'
+    r = report.get("report") or {}
+    findings = "".join(
+        f'<li><b>{escape(f.get("metric", ""))}</b>: {escape(f.get("explanation", ""))}'
+        f'<br><i>Next check:</i> {escape(f.get("next_check", ""))}</li>'
+        for f in r.get("findings", []))
+    by = report.get("written_by", "")
+    return (f'<section class="card"><div class="head"><h2>Latest report</h2>'
+            f'<span class="meta">{escape(report.get("day", ""))} {escape(report.get("kind", ""))}</span></div>'
+            f'<p class="headline">{escape(r.get("headline", ""))}</p>'
+            f'{"<ul>" + findings + "</ul>" if findings else ""}'
+            f'<p class="meta">Written by {escape(by)}. Flags come from fixed rules.</p></section>')
+
+
+CSS = """
+:root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--muted:#666;--grid:#e4e4e4;
+--series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111;--surface:#191919;--text:#efefef;
+--muted:#9c9c9c;--grid:#2e2e2e;--series:#338ced;--band:#338ced;--good:#0aac23;--bad:#eb6263;--info:#9c9c9c}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--text)}
+main{max-width:720px;margin:0 auto;padding:12px;overflow-wrap:anywhere}
+header h1{font-size:20px;margin:8px 0 2px}.meta{color:var(--muted);font-size:13px}
+nav{display:flex;gap:6px;margin:10px 0;flex-wrap:wrap}
+nav a{padding:6px 12px;border-radius:16px;border:1px solid var(--grid);color:var(--text);text-decoration:none;font-size:14px}
+nav a.on{background:var(--text);color:var(--surface)}
+.card{background:var(--surface);border-radius:12px;padding:12px 14px;margin:10px 0}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+h2{font-size:16px;margin:0}h3{font-size:14px;color:var(--muted);margin:22px 4px 4px;text-transform:uppercase;letter-spacing:.04em}
+.facts{margin:4px 0;color:var(--muted);font-size:13px}.headline{font-weight:600}
+.chip{font-size:12px;padding:2px 8px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+.chip.ok{color:var(--good)}.chip.bad{color:var(--bad)}.chip.info{color:var(--info)}
+svg{width:100%;height:auto;display:block}
+.grid{stroke:var(--grid);stroke-width:1}.tick{fill:var(--muted);font-size:10px}
+.band{fill:var(--band);opacity:.14}.center{stroke:var(--band);stroke-width:1;stroke-dasharray:4 3;opacity:.7}
+.limit{stroke:var(--bad);stroke-width:1;stroke-dasharray:5 4;opacity:.7}
+.line{fill:none;stroke:var(--series);stroke-width:2;opacity:.35}
+.dot{fill:var(--series);stroke:var(--surface);stroke-width:2}.dot.out{fill:var(--bad)}
+details{margin-top:6px;font-size:13px}summary{color:var(--muted);cursor:pointer}
+table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-align:left}
+.empty{color:var(--muted);font-size:13px}
+"""
+
+
+def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=DEFAULT_RANGE,
+               link=lambda **kw: "?", vehicles=()):
+    """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key."""
+    range_key = range_key if range_key in RANGES else DEFAULT_RANGE
+    days = RANGES[range_key][1]
+    version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
+    base_by_metric = {f'{b["param"]}@{b["window"]}': b for b in base_items if "param" in b}
+    units = _units(summaries)
+
+    all_points = {}
+    for m in list(bl.MONITORED) + CONTEXT:
+        pts = [(_parse(t), v) for t, v in bl.trip_points(trips, summaries, m, version)]
+        if days:
+            pts = [(t, v) for t, v in pts if t >= now - timedelta(days=days)]
+        all_points[m.name] = pts
+    starts = [t for pts in all_points.values() for t, _ in pts]
+    t0 = now - timedelta(days=days) if days else (min(starts) if starts else now - timedelta(days=30))
+    t1 = now
+
+    committed = [t for t in trips if int(t.get("summary_version", 1)) == version]
+    last = max((t["start"] for t in committed), default=None)
+    flagged = [b for b in base_items if b.get("status") == "flagged"]
+    overall = (f'<span class="chip bad">⚠ {len(flagged)} metric(s) flagged</span>' if flagged
+               else '<span class="chip ok">✓ Everything normal</span>')
+
+    nav = "".join(f'<a class="{"on" if k == range_key else ""}" href="{escape(link(r=k, v=vehicle_id))}">'
+                  f'{label}</a>' for k, (label, _) in RANGES.items())
+    other = "".join(f' · <a href="{escape(link(r=range_key, v=v))}">{escape(v)}</a>'
+                    for v in vehicles if v != vehicle_id)
+
+    def cards(metrics, monitored):
+        return "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
+                             units.get(m.param, ""), t0, t1, monitored) for m in metrics)
+
+    engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))]
+    electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
+    last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">'
+        f'<title>DriveWise {escape(vehicle_id)}</title><style>{CSS}</style></head><body><main>'
+        f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
+        f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
+        f'{overall}</header><nav>{nav}</nav>'
+        f'{_report_block(report)}'
+        f'<h3>Engine</h3>{cards(engine, True)}'
+        f'<h3>Electrical</h3>{cards(electrical, True)}'
+        f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'
+        '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
+        'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
+        'Rules: docs/decisions/0005.</p></main></body></html>'
+    )

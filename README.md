@@ -7,9 +7,9 @@ report written by Claude.
 
 > **Status:** It's deployed and running on my own car (a 2016 Mazda 6) with 17 real
 > drives so far. Ingest, baselines, drift detection, reports and the dashboard are all
-> live. The reports use Claude through Anthropic's API. I built them for Amazon
+> live, plus a private stats page I open from my phone's home screen. The reports use Claude through Anthropic's API. I built them for Amazon
 > Bedrock first, but AWS wouldn't enable Claude on my account, so I made the
-> provider a deploy-time switch (more in [ADR 0006](docs/decisions/0006-claude-reports-on-bedrock.md)).
+> provider a deploy-time switch (more in [ADR 0006](docs/decisions/0006-reports-on-bedrock.md)).
 
 ## Why I built this
 My car is getting older, and I wanted to see problems coming instead of finding
@@ -32,6 +32,8 @@ EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
                               |  "BaselineCompleted" event
                               v
                           ReportFn --> Claude Opus 5.5 (Anthropic API, or Bedrock) --> S3 reports/ + SNS email
+
+phone bookmark --> Function URL --> StatsFn --> charts from DynamoDB + latest report
 
 CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
 ```
@@ -66,7 +68,16 @@ while it sits idle.
    - My code throws out anything Claude says about metrics that weren't flagged.
    - If the model refuses or fails, the email still goes out with the raw flags.
      An AI hiccup should never hide a real warning.
-4. **Observe.** I have alarms on the dead-letter queue and on Lambda errors, plus
+4. **Stats page** ([page](lambdas/stats/stats.py)). One link on my phone's home
+   screen opens a page with a chart per metric: one dot per trip, my car's normal
+   band shaded, anything outside it in red, plus the latest report.
+   - It's a Lambda Function URL that builds the page on every request, so it's
+     always current and costs nothing while nobody's looking.
+   - Every report email ends with the link too, so it's one tap from the inbox.
+   - A long random key in the link (kept in SSM) protects it. A wrong key gets a
+     404 before any data is read. The page is plain HTML and SVG, with no
+     JavaScript.
+5. **Observe.** I have alarms on the dead-letter queue and on Lambda errors, plus
    one dashboard that tells me at a glance whether everything ran.
 
 ## Results so far
@@ -82,8 +93,8 @@ while it sits idle.
 - **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
   retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
   off the alarm.
-- **Tests:** 69 unit tests (parsers, summaries, ingest, baseline, report with a
-  fake Claude), plus 34 checks on the generated CloudFormation (security, least
+- **Tests:** 95 unit tests (parsers, summaries, ingest, baseline, report with a
+  fake Claude, the stats page and its key check), plus 41 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 
 ## Cost
@@ -94,20 +105,21 @@ bill once the pipeline has run for a full month:
 
 | Service | Why it's cheap | Est. / month |
 |---------|----------------|--------------|
-| Lambda (3 functions, arm64) | a few hundred short invocations | free tier |
+| Lambda (4 functions, arm64, one behind a free Function URL) | a few hundred short invocations | free tier |
 | SQS (queue + DLQ) | Lambda's idle long-polling stays under 1M requests | free tier |
 | DynamoDB (on-demand) | I only store per-trip summaries, KBs of data | < $0.05 |
 | S3 | raw CSVs (MBs), moved to Infrequent Access after 30 days | < $0.05 |
 | EventBridge, SNS email | a schedule, a few events and emails | free |
 | CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
 | Claude Opus 5.5 (Anthropic API, billed by Anthropic) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
-| SSM Parameter Store | one SecureString for the API key (standard tier) | free |
+| SSM Parameter Store | two SecureStrings, the API key and the stats page key (standard tier) | free |
 | **Total** | | **well under $1** |
 
 Things I deliberately stayed away from: NAT gateways, ElastiCache, provisioned
 capacity, and custom metrics. Charting my car's actual values on the dashboard
 would have taken about 14 custom metrics, roughly $4 a month, which is 40% of my
-budget for numbers the weekly report already explains.
+budget for numbers the weekly report already explains. I chart my car's values on my own
+stats page instead, which costs nothing ([ADR 0008](docs/decisions/0008-stats-page-on-a-function-url.md)).
 
 ## Design decisions
 I wrote up every major decision: what I chose, what I considered instead, and
@@ -117,8 +129,9 @@ the tradeoffs.
 - [0003: DynamoDB single-table key design](docs/decisions/0003-dynamodb-key-design.md)
 - [0004: SQS queue and dead-letter queue in front of ingest](docs/decisions/0004-sqs-queue-and-dlq.md)
 - [0005: Baselines and drift rules](docs/decisions/0005-baselines-and-drift-rules.md)
-- [0006: Health reports written by Claude (Anthropic API, Bedrock optional)](docs/decisions/0006-claude-reports-on-bedrock.md)
+- [0006: Health reports written by Claude (Anthropic API, Bedrock optional)](docs/decisions/0006-reports-on-bedrock.md)
 - [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
+- [0008: Phone stats page on a Lambda Function URL](docs/decisions/0008-stats-page-on-a-function-url.md)
 
 ## What I learned
 - **My real data proved my assumptions wrong.** I planned to watch short-term fuel
@@ -174,6 +187,7 @@ For deploying, smoke tests and my helper scripts, see [infra/README.md](infra/RE
 - `lambdas/ingest/`: CSV adapters, trip summaries, ingest handler
 - `lambdas/baseline/`: drift rules and the nightly baseline Lambda
 - `lambdas/report/`: report rules and the Claude report Lambda (Anthropic API or Bedrock)
+- `lambdas/stats/`: the phone stats page (HTML and SVG charts, built per request)
 - `infra/`: AWS CDK stack, its tests, and my CloudShell scripts (smoke test, upload, reprocess, run)
 - `sample-data/`: two small public samples (no VIN or GPS); my full drives stay private
 - `docs/decisions/`: my architecture decision records

@@ -1,6 +1,6 @@
 # 0006: Health reports written by Claude (Anthropic API, Bedrock optional)
 
-Status: accepted (not yet verified against a live flag)
+Status: accepted (Anthropic API path verified end to end on 2026-12-07; not yet run on a real flag)
 
 ## Context
 The baseline rules (ADR 0005) produce structured flags such as
@@ -129,3 +129,5 @@ supports two providers, chosen at deploy time:
   AWS, and the trip summaries leave the AWS account to go to Anthropic. They
   are only my own car's sensor statistics, so that is acceptable. The prompt,
   schema, validation and fallback behaviour are identical for both providers.
+- **Verified.** `run_report.sh mazda6 --claude` returned
+  `written_by: "claude-opus-5-5"`, and the digest email arrived.
