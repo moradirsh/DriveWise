@@ -29,7 +29,13 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    it), then one chart per monitored metric (fuel trim at cruise, highway and
    idle, coolant, charging voltage, battery resistance and state of charge).
    After those come context charts the rules don't judge (oil, intake and
-   outside temperature). Ranges are 30 / 90 days, 1 year, or all.
+   outside temperature). Ranges are 30 / 90 days, 1 year, or all. At the top
+   there's a strip of tiles, one per monitored metric (status, latest value,
+   a sparkline), and each tile jumps to its chart.
+   Each chart has a plain-English sentence ("Within normal on 15 of 17 trips,
+   holding level") and a trend line. The line uses the same Theil-Sen method
+   and the same minimums (10 trips over 4 weeks) as the trend rule, so the
+   line and the rule can't disagree about what counts as enough data.
 2. **The charts show what the rules judged.** Each dot is one trip, computed by
    `baseline.trip_points` itself (the file is copied into the bundle). The
    shaded band is the current normal range (baseline ± threshold), dots

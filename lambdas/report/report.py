@@ -177,6 +177,6 @@ def render_email(vehicle_id, report, level, kind, day, stats_link=None):
         lines += ["Data notes: " + report["data_notes"], ""]
     if stats_link:
         lines += ["Charts for every metric: " + stats_link, ""]
-    lines.append("Flags come from fixed rules (docs/decisions/0005); the wording is written by Claude.")
+    lines.append("Flags come from fixed rules (docs/decisions/0005).")
     subject = f"DriveWise {vehicle_id} {kind} {day}: {title}"
     return subject[:100], "\n".join(lines)

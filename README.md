@@ -70,7 +70,9 @@ while it sits idle.
      An AI hiccup should never hide a real warning.
 4. **Stats page** ([page](lambdas/stats/stats.py)). One link on my phone's home
    screen opens a page with a chart per metric: one dot per trip, my car's normal
-   band shaded, anything outside it in red, plus the latest report.
+   band shaded, anything outside it in red, a trend line, and one plain-English
+   sentence per chart ("within normal on 15 of 17 trips, holding level"). A strip
+   of tiles at the top shows every metric at a glance.
    - It's a Lambda Function URL that builds the page on every request, so it's
      always current and costs nothing while nobody's looking.
    - Every report email ends with the link too, so it's one tap from the inbox.
@@ -93,7 +95,7 @@ while it sits idle.
 - **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
   retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
   off the alarm.
-- **Tests:** 95 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 101 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 41 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

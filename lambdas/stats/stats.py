@@ -8,12 +8,17 @@ Each chart plots the same one-point-per-trip values the baseline rules use
   - shaded band: the current normal range (baseline median +/- threshold)
   - dashed lines: fixed limits (for example coolant 105 C)
   - status chip: ok / flagged (with the flag types) / still learning
+  - trend line: robust (Theil-Sen) slope over the trips shown, the same
+    method the trend rule uses, drawn only with enough trips and weeks
+  - one plain-English sentence per chart ("within normal on 15 of 17 trips,
+    holding level"), and an at-a-glance strip of every metric at the top
 
 The page is plain HTML + inline SVG: no JavaScript, no external requests,
 so it loads fast on a phone and can run under a strict Content-Security-Policy.
 """
 from datetime import datetime, timedelta, timezone
 from html import escape
+from statistics import median
 
 try:
     import baseline as bl
@@ -49,6 +54,16 @@ CONTEXT = [
 
 CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT})
 
+SHORT = {
+    "ltft_b1_pct@warm_cruise": "Fuel trim · cruise",
+    "ltft_b1_pct@warm_highway": "Fuel trim · highway",
+    "ltft_b1_pct@warm_idle": "Fuel trim · idle",
+    "coolant_temp_c@warm_cruise": "Coolant",
+    "ctrl_module_v@all": "Charging",
+    "battery_resistance_mohm@all": "Battery resist.",
+    "battery_soc_pct@all": "Battery charge",
+}
+
 UNIT_LABEL = {"degC": "°C", "%": "%", "V": "V", "mOhm": "mΩ"}
 
 # Chart geometry (SVG user units; the SVG scales to the card width).
@@ -83,8 +98,29 @@ def _nice_ticks(lo, hi, n=4):
     return ticks
 
 
-def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label=""):
-    """points = [(datetime, value)], oldest first. band = (low, high, center) or None."""
+def _day(t):
+    return t.timestamp() / 86400
+
+
+def trend_line(points):
+    """(slope per day, intercept) by Theil-Sen, or None when there are too few
+    trips or weeks to mean anything (same minimums as the trend rule)."""
+    if len(points) < bl.TREND_MIN_TRIPS:
+        return None
+    xs, ys = [_day(t) for t, _ in points], [v for _, v in points]
+    if xs[-1] - xs[0] < bl.TREND_MIN_SPAN_DAYS:
+        return None
+    slope = bl.theil_sen_slope(xs, ys)
+    return slope, median(y - slope * x for x, y in zip(xs, ys))
+
+
+def _anchor(name):
+    return "m-" + name.replace("@", "-").replace("_", "-")
+
+
+def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None):
+    """points = [(datetime, value)], oldest first. band = (low, high, center) or None.
+    trend = (slope per day, intercept) from trend_line(), or None."""
     if not points:
         return '<p class="empty">No trips with enough data in this range.</p>'
     values = [v for _, v in points]
@@ -128,6 +164,12 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="")
     if len(points) > 1:
         path = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in points)
         parts.append(f'<polyline class="line" points="{path}"/>')
+    if trend:
+        slope, icpt = trend
+        (ta, _), (tb, _) = points[0], points[-1]
+        ya, yb = (min(max(slope * _day(t) + icpt, lo), hi) for t in (ta, tb))
+        parts.append(f'<line class="trend" x1="{x(ta):.1f}" x2="{x(tb):.1f}" '
+                     f'y1="{y(ya):.1f}" y2="{y(yb):.1f}"/>')
     for i, (t, v) in enumerate(points):
         outside = band and not (band[0] <= v <= band[1])
         cls = "dot out" if outside else "dot"
@@ -136,6 +178,79 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="")
                      f'<title>{t:%b %d %H:%M} UTC: {_fmt(v)} {escape(unit)}</title></circle>')
     parts.append("</svg>")
     return "".join(parts)
+
+
+def sparkline(points, band=None, bad=False):
+    """Tiny chart for the overview tiles: line, normal band, latest dot."""
+    if not points:
+        return ""
+    values = [v for _, v in points] + (list(band[:2]) if band else [])
+    lo, hi = min(values), max(values)
+    if hi - lo < 1e-9:
+        lo, hi = lo - 1, hi + 1
+    n = len(points)
+
+    def x(i):
+        return 3 + 114 * (i / (n - 1) if n > 1 else 1)
+
+    def y(v):
+        return 3 + 24 * (hi - v) / (hi - lo)
+
+    out = ['<svg class="sparksvg" viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">']
+    if band:
+        out.append(f'<rect class="band" x="0" y="{y(band[1]):.1f}" width="120" '
+                   f'height="{max(y(band[0]) - y(band[1]), 1):.1f}"/>')
+    if n > 1:
+        out.append('<polyline class="spark" points="'
+                   + " ".join(f"{x(i):.1f},{y(v):.1f}" for i, (_, v) in enumerate(points)) + '"/>')
+    out.append(f'<circle class="dot{" out" if bad else ""}" cx="{x(n - 1):.1f}" '
+               f'cy="{y(points[-1][1]):.1f}" r="3"/></svg>')
+    return "".join(out)
+
+
+FLAG_TEXT = {
+    "out_of_range": lambda f, u: f"Latest trip is outside the safe limit ({_fmt(float(f['value']))} {u}).",
+    "unusual_trip": lambda f, u: f"Latest trip was unusual: {float(f['delta']):+.1f} {u} from normal.",
+    "shift": lambda f, u: f"Recent trips moved {float(f['delta']):+.1f} {u} from normal.",
+    "trend": lambda f, u: f"Drifting {float(f['change_per_30d']):+.1f} {u} a month.",
+}
+
+
+def describe(metric, points, base, unit, band, trend):
+    """One plain-English sentence about what the chart shows."""
+    if not points:
+        return "No trips with enough data yet."
+    status = (base or {}).get("status")
+    if status == "flagged":
+        said = []
+        for f in base.get("flags", []):
+            try:
+                said.append(FLAG_TEXT[f["type"]](f, unit))
+            except (KeyError, TypeError, ValueError):  # unknown type or missing numbers
+                said.append(f"Flagged: {str(f.get('type', '?')).replace('_', ' ')}.")
+        return " ".join(said)
+
+    parts = []
+    if band:
+        inside = sum(band[0] <= v <= band[1] for _, v in points)
+        parts.append(f"Within normal on {inside} of {len(points)} trips")
+    elif status == "insufficient_data":
+        parts.append(f"Still learning what's normal ({len(points)} trips so far)")
+    else:
+        lo, hi = min(v for _, v in points), max(v for _, v in points)
+        parts.append(f"Ranged {_fmt(lo)} to {_fmt(hi)} {unit} over {len(points)} trips")
+
+    if trend:
+        per_month = trend[0] * bl.TREND_HORIZON_DAYS
+        moved = trend[0] * (_day(points[-1][0]) - _day(points[0][0]))
+        way = "up" if per_month > 0 else "down"
+        if metric.floor and abs(moved) < metric.floor / 2:
+            parts.append("holding level")
+        elif metric.floor and abs(moved) < metric.floor:
+            parts.append(f"edging {way} about {per_month:+.1f} {unit} a month (too small to flag)")
+        else:
+            parts.append(f"trending {way} about {per_month:+.1f} {unit} a month")
+    return ", ".join(parts) + "."
 
 
 def _units(summaries):
@@ -168,8 +283,6 @@ def _card(metric, points, base, unit, t0, t1, monitored):
         facts.append(f"Normal {_fmt(center)} ± {_fmt(thr)} {unit}")
     if points:
         facts.append(f"Latest {_fmt(points[-1][1])} {unit}")
-    if base and base.get("trend_per_30d") is not None:
-        facts.append(f"Trend {float(base['trend_per_30d']):+.1f} {unit} / 30 days")
     limits = (metric.low, metric.high) if monitored else (None, None)
     if any(lim is not None for lim in limits):
         lo_txt = f"{_fmt(metric.low)}" if metric.low is not None else ""
@@ -179,11 +292,29 @@ def _card(metric, points, base, unit, t0, t1, monitored):
     chip = _status_chip(base, len(points)) if monitored else '<span class="chip info">Context</span>'
     rows = "".join(f"<tr><td>{t:%Y-%m-%d %H:%M}</td><td>{_fmt(v)} {escape(unit)}</td></tr>"
                    for t, v in reversed(points))
-    return (f'<section class="card"><div class="head"><h2>{escape(title)}</h2>{chip}</div>'
+    trend = trend_line(points)
+    return (f'<section class="card" id="{_anchor(metric.name)}"><div class="head">'
+            f'<h2>{escape(title)}</h2>{chip}</div>'
+            f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}</p>'
             f'<p class="facts">{escape(" · ".join(facts))}</p>'
-            f'{svg_chart(points, t0, t1, band, limits, unit, title)}'
+            f'{svg_chart(points, t0, t1, band, limits, unit, title, trend)}'
             f'<details><summary>What is this? / data</summary><p>{escape(metric.why)}</p>'
             f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></details></section>')
+
+
+def _tile(metric, points, base, unit):
+    status = (base or {}).get("status")
+    icon, cls = {"flagged": ("⚠", "bad"), "ok": ("✓", "ok")}.get(status, ("…", "info"))
+    b = (base or {}).get("baseline")
+    band = None
+    if b:
+        c, thr = float(b["median"]), float(b["threshold"])
+        band = (c - thr, c + thr)
+    latest = f"{_fmt(points[-1][1])} {unit}" if points else "–"
+    return (f'<a class="tile" href="#{_anchor(metric.name)}">'
+            f'<span class="tname">{escape(SHORT.get(metric.name, metric.name))}</span>'
+            f'<span class="tval"><span class="{cls}">{icon}</span> {escape(latest)}</span>'
+            f'{sparkline(points, band, status == "flagged")}</a>')
 
 
 def _report_block(report):
@@ -194,12 +325,13 @@ def _report_block(report):
         f'<li><b>{escape(f.get("metric", ""))}</b>: {escape(f.get("explanation", ""))}'
         f'<br><i>Next check:</i> {escape(f.get("next_check", ""))}</li>'
         for f in r.get("findings", []))
-    by = report.get("written_by", "")
+    # Only worth mentioning when the AI summary didn't run.
+    note = "Raw rule results (no summary this time). " if report.get("written_by") == "rules" else ""
     return (f'<section class="card"><div class="head"><h2>Latest report</h2>'
             f'<span class="meta">{escape(report.get("day", ""))} {escape(report.get("kind", ""))}</span></div>'
             f'<p class="headline">{escape(r.get("headline", ""))}</p>'
             f'{"<ul>" + findings + "</ul>" if findings else ""}'
-            f'<p class="meta">Written by {escape(by)}. Flags come from fixed rules.</p></section>')
+            f'<p class="meta">{note}Flags come from fixed rules.</p></section>')
 
 
 CSS = """
@@ -228,6 +360,14 @@ svg{width:100%;height:auto;display:block}
 details{margin-top:6px;font-size:13px}summary{color:var(--muted);cursor:pointer}
 table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-align:left}
 .empty{color:var(--muted);font-size:13px}
+.says{margin:6px 0 2px}
+.trend{stroke:var(--text);stroke-width:2;opacity:.55;stroke-linecap:round}
+.spark{fill:none;stroke:var(--series);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.sparksvg{height:26px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:10px 0;align-items:start}
+.tile{background:var(--surface);border-radius:10px;padding:8px 10px;color:var(--text);text-decoration:none;display:block}
+.tname{display:block;font-size:12px;color:var(--muted)}.tval{display:block;font-weight:600;margin:2px 0 4px}
+.ok{color:var(--good)}.bad{color:var(--bad)}.info{color:var(--info)}
 """
 
 
@@ -265,6 +405,8 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         return "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
                              units.get(m.param, ""), t0, t1, monitored) for m in metrics)
 
+    tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
+                    for m in bl.MONITORED)
     engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
     last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
@@ -276,11 +418,13 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
         f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
         f'{overall}</header><nav>{nav}</nav>'
+        f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
         f'<h3>Engine</h3>{cards(engine, True)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
         f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
+        'Dark line = trend over the trips shown (needs 10+ trips over 4+ weeks). '
         'Rules: docs/decisions/0005.</p></main></body></html>'
     )

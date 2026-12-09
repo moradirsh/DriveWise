@@ -132,7 +132,10 @@ Next (roadmap revised 2026-11-14):
    link; `--rotate` replaces it). Plain HTML + inline SVG, no JS, strict CSP. Reuses baseline.py
    (copied into the bundle; custom asset hash covers it). Owner chose engine/electrical health over
    fuel economy (not wanted). 2026-12-08: report emails end with the stats link (report Lambda gets
-   ssm:GetParameter on the stats key; email still sent if the key is missing).
+   ssm:GetParameter on the stats key; email still sent if the key is missing). Also 2026-12-08:
+   page got overview tiles, a sentence per chart and a Theil-Sen trend line (no JS yet). Queued
+   after upload, owner interested: tap/drag readout and linked-trip highlight across charts (small
+   inline JS allowed by CSP hash, no chart library).
    NOT DEPLOYED YET as of 2026-12-07 (code + tests done, uncommitted). Next session starts here:
    deploy, `./stats_url.sh`, open on the phone, check the charts against real data (axis scaling,
    idle LTFT, battery cards), fix whatever looks off.

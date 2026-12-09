@@ -129,7 +129,7 @@ def test_page_shows_charts_status_and_latest_report():
     assert "✓ Normal" in body and "⚠ Flagged: shift" in body
     assert "1 metric(s) flagged" in body
     assert "Normal 5.4 ± 3 %" in body
-    assert "Written by claude-opus-5-5" in body
+    assert "Flags come from fixed rules" in body and "Raw rule results" not in body
 
 
 def test_model_text_is_escaped():
@@ -194,3 +194,56 @@ def test_ticks_are_round_and_cover_the_range():
     ticks = st._nice_ticks(3.2, 8.7)
     assert ticks and all(3.2 <= x <= 8.7 for x in ticks)
     assert all(abs(x * 4 - round(x * 4)) < 1e-9 for x in ticks)
+
+
+# --- readability: sentences, trend line, overview tiles ---
+
+LTFT = next(m for m in st.bl.MONITORED if m.name == "ltft_b1_pct@warm_cruise")
+
+
+def _pts(values, every_days=3):
+    return [(NOW - timedelta(days=every_days * (len(values) - i)), v) for i, v in enumerate(values)]
+
+
+def test_sentence_for_a_steady_metric():
+    pts = _pts([5.4] * 12)
+    band = (2.4, 8.4, 5.4)
+    text = st.describe(LTFT, pts, {"status": "ok"}, "%", band, st.trend_line(pts))
+    assert text == "Within normal on 12 of 12 trips, holding level."
+
+
+def test_sentence_for_slow_drift_below_the_flag():
+    # 0.15% per trip, 3 days apart = +1.5% a month; 1.65% over 33 days: between floor/2 and floor 3
+    pts = _pts([5.0 + 0.15 * i for i in range(12)])
+    text = st.describe(LTFT, pts, {"status": "ok"}, "%", (2, 8, 5), st.trend_line(pts))
+    assert "edging up about +1.5 % a month (too small to flag)" in text
+
+
+def test_sentence_for_a_flag_uses_the_numbers():
+    base = {"status": "flagged", "flags": [{"type": "shift", "delta": Decimal("3.6")},
+                                           {"type": "trend", "change_per_30d": Decimal("1.2")}]}
+    text = st.describe(LTFT, _pts([9.0] * 5), base, "%", None, None)
+    assert text == "Recent trips moved +3.6 % from normal. Drifting +1.2 % a month."
+
+
+def test_sentence_while_learning_and_for_context():
+    assert "Still learning" in st.describe(LTFT, _pts([5.0] * 3), {"status": "insufficient_data"},
+                                           "%", None, None)
+    ctx = st.CONTEXT[-1]
+    assert st.describe(ctx, _pts([4.0, 18.0]), None, "°C", None, None) == \
+        "Ranged 4 to 18 °C over 2 trips."
+
+
+def test_trend_line_needs_enough_trips_and_weeks():
+    assert st.trend_line(_pts([5.0] * 9)) is None                 # too few trips
+    assert st.trend_line(_pts([5.0] * 12, every_days=1)) is None  # only 11 days
+    slope, _ = st.trend_line(_pts([5.0 + 0.1 * i for i in range(12)]))
+    assert abs(slope - 0.1 / 3) < 1e-9                            # 0.1 per trip, trips 3 days apart
+
+
+def test_page_has_trend_line_and_tiles_linking_to_charts():
+    body = call(table=FakeTable(items(n=20), page_size=100), r="all")["body"]  # 38 days of trips
+    assert 'class="trend"' in body
+    assert body.count('class="tile"') == len(st.bl.MONITORED)
+    assert 'href="#m-ltft-b1-pct-warm-cruise"' in body and 'id="m-ltft-b1-pct-warm-cruise"' in body
+    assert "Within normal on" in body
