@@ -112,7 +112,9 @@ def _python_code(src: Path, extra_files=()) -> lambda_.Code:
     """extra_files: modules shared from another Lambda folder (copied in).
     Their content goes into the asset hash, so editing one redeploys this
     Lambda too (the default hash only looks at src)."""
-    hash_kw = {}
+    # exclude only matters for the default (source) hash; with a custom hash
+    # CDK ignores it and warns, and the bundler only copies *.py anyway.
+    hash_kw = {"exclude": ["__pycache__", "*.pyc"]}
     if extra_files:
         h = hashlib.sha256()
         for f in sorted([*src.glob("*.py"), src / "requirements.txt", *extra_files]):
@@ -121,7 +123,6 @@ def _python_code(src: Path, extra_files=()) -> lambda_.Code:
         hash_kw = {"asset_hash_type": AssetHashType.CUSTOM, "asset_hash": h.hexdigest()}
     return lambda_.Code.from_asset(
         str(src),
-        exclude=["__pycache__", "*.pyc"],
         bundling=BundlingOptions(
             image=DockerImage.from_registry("unused-local-bundling-only"),
             local=_LocalPipBundler(src, extra_files),
