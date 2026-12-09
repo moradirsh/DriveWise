@@ -70,7 +70,7 @@ REPORT = {"day": "2026-12-06", "kind": "digest", "written_by": "claude-opus-5-5"
 def env(monkeypatch):
     monkeypatch.setenv("STATS_KEY_PARAM", "/drivewise/stats-key")
     monkeypatch.setenv("DATA_BUCKET", "bucket")
-    h._key.update(value=None, at=0.0)
+    h._keys.clear()
 
 
 def call(k=KEY, ssm=None, s3=None, table=None, **qs):
@@ -247,3 +247,112 @@ def test_page_has_trend_line_and_tiles_linking_to_charts():
     assert body.count('class="tile"') == len(st.bl.MONITORED)
     assert 'href="#m-ltft-b1-pct-warm-cruise"' in body and 'id="m-ltft-b1-pct-warm-cruise"' in body
     assert "Within normal on" in body
+
+
+# --- upload link (ADR 0009) ---
+
+import base64
+import hashlib
+import re
+
+UKEY = "u" * 40
+
+
+class ParameterNotFound(Exception):
+    pass
+
+
+class KeysSSM:
+    def __init__(self, keys):
+        self.keys = keys
+
+    def get_parameter(self, Name, WithDecryption):
+        if Name not in self.keys:
+            raise ParameterNotFound(Name)
+        return {"Parameter": {"Value": self.keys[Name]}}
+
+
+BOTH = {"/drivewise/stats-key": KEY, "/drivewise/upload-key": UKEY}
+
+
+class UploadS3(FakeS3):
+    def __init__(self):
+        super().__init__(reports={})
+        self.presign = None
+
+    def generate_presigned_post(self, Bucket, Key, Conditions, ExpiresIn):
+        self.presign = {"Bucket": Bucket, "Key": Key, "Conditions": Conditions, "ExpiresIn": ExpiresIn}
+        return {"url": "https://bucket.s3.us-west-2.amazonaws.com/",
+                "fields": {"key": Key, "policy": "cG9saWN5", "x-amz-signature": "sig"}}
+
+
+@pytest.fixture
+def upload_env(monkeypatch):
+    monkeypatch.setenv("UPLOAD_KEY_PARAM", "/drivewise/upload-key")
+
+
+def ucall(u=None, k=None, keys=BOTH, s3=None):
+    qs = {key: val for key, val in (("u", u), ("k", k)) if val is not None}
+    event = {"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": qs}
+    return h.handler(event, table=FakeTable(items(), page_size=100), s3=s3 or UploadS3(),
+                     ssm=KeysSSM(keys), now=NOW)
+
+
+def test_upload_key_shows_the_upload_card(upload_env):
+    s3 = UploadS3()
+    r = ucall(u=UKEY, s3=s3)
+    assert r["statusCode"] == 200
+    body = r["body"]
+    assert "Upload drives" in body and 'action="https://bucket.s3.us-west-2.amazonaws.com/"' in body
+    assert f"<script>{st.UPLOAD_JS}</script>" in body
+    assert "&quot;policy&quot;" in body and "&quot;key&quot;" not in body  # key is set per file
+    assert f"?u={UKEY}&amp;r=" in body and f"k={KEY}" not in body           # links keep the upload key
+
+
+def test_upload_page_csp_allows_only_that_script_and_bucket(upload_env):
+    csp = ucall(u=UKEY)["headers"]["Content-Security-Policy"]
+    digest = base64.b64encode(hashlib.sha256(st.UPLOAD_JS.encode()).digest()).decode()
+    assert f"script-src 'sha256-{digest}'" in csp
+    assert "connect-src https://bucket.s3.us-west-2.amazonaws.com;" in csp
+    assert "form-action https://bucket.s3.us-west-2.amazonaws.com;" in csp
+    assert "default-src 'none'" in csp and "unsafe-eval" not in csp
+
+
+def test_signed_upload_is_scoped_capped_and_short_lived(upload_env):
+    s3 = UploadS3()
+    ucall(u=UKEY, s3=s3)
+    p = s3.presign
+    assert p["Key"] == "raw/vehicle_id=mazda6/${filename}"
+    assert ["starts-with", "$key", "raw/vehicle_id=mazda6/"] in p["Conditions"]
+    assert ["content-length-range", 1, h.UPLOAD_MAX_BYTES] in p["Conditions"]
+    assert p["ExpiresIn"] <= 15 * 60
+
+
+def test_view_link_has_no_upload_and_no_script(upload_env):
+    s3 = UploadS3()
+    r = ucall(k=KEY, s3=s3)
+    assert r["statusCode"] == 200 and s3.presign is None
+    assert "Upload drives" not in r["body"] and "<script" not in r["body"]
+    csp = r["headers"]["Content-Security-Policy"]
+    assert "script-src" not in csp and "form-action 'none'" in csp
+
+
+def test_keys_are_not_interchangeable(upload_env):
+    assert ucall(u=KEY)["statusCode"] == 404   # view key can't upload
+    assert ucall(k=UKEY)["statusCode"] == 404  # upload key isn't a view key either
+
+
+def test_missing_upload_key_breaks_only_uploads(upload_env):
+    keys = {"/drivewise/stats-key": KEY}
+    assert ucall(u="", keys=keys)["statusCode"] == 404
+    assert ucall(u=UKEY, keys=keys)["statusCode"] == 404
+    assert ucall(k=KEY, keys=keys)["statusCode"] == 200
+
+
+def test_upload_filename_rule_matches_upload_drives_sh():
+    js = re.search(r"file\.name\.match\(/(.+)/i\)", st.UPLOAD_JS).group(1)
+    rule = re.compile(js, re.IGNORECASE)
+    for name in ["2026-11-07_14-53-58.csv", "2026-11-07 14-53-58.csv", "2026-11-07_14-53-58.CSV"]:
+        assert rule.match(name), name
+    for name in ["drive.csv", "2026-11-07_14-53-58 2.csv", "2026-11-07_14-53-58.csv.txt", "x2026-11-07_14-53-58.csv"]:
+        assert not rule.match(name), name

@@ -34,6 +34,7 @@ EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
                           ReportFn --> Claude Opus 5.5 (Anthropic API, or Bedrock) --> S3 reports/ + SNS email
 
 phone bookmark --> Function URL --> StatsFn --> charts from DynamoDB + latest report
+                                          \__ upload key: signed POST --> phone uploads CSVs straight to S3 raw/
 
 CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
 ```
@@ -77,8 +78,12 @@ while it sits idle.
      always current and costs nothing while nobody's looking.
    - Every report email ends with the link too, so it's one tap from the inbox.
    - A long random key in the link (kept in SSM) protects it. A wrong key gets a
-     404 before any data is read. The page is plain HTML and SVG, with no
-     JavaScript.
+     404 before any data is read. The page is plain HTML and SVG.
+   - **Uploading from my phone** ([ADR 0009](docs/decisions/0009-upload-from-the-phone.md)).
+     A second bookmark, with its own key, adds an "Upload drives" button. I pick
+     the CSVs from the Files app, and each one goes straight to S3 with a
+     15-minute signed policy that only allows my car's folder. Ingest doesn't
+     know the difference.
 5. **Observe.** I have alarms on the dead-letter queue and on Lambda errors, plus
    one dashboard that tells me at a glance whether everything ran.
 
@@ -95,8 +100,8 @@ while it sits idle.
 - **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
   retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
   off the alarm.
-- **Tests:** 101 unit tests (parsers, summaries, ingest, baseline, report with a
-  fake Claude, the stats page and its key check), plus 41 checks on the generated CloudFormation (security, least
+- **Tests:** 108 unit tests (parsers, summaries, ingest, baseline, report with a
+  fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 
 ## Cost
@@ -114,7 +119,7 @@ bill once the pipeline has run for a full month:
 | EventBridge, SNS email | a schedule, a few events and emails | free |
 | CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
 | Claude Opus 5.5 (Anthropic API, billed by Anthropic) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
-| SSM Parameter Store | two SecureStrings, the API key and the stats page key (standard tier) | free |
+| SSM Parameter Store | three SecureStrings: the API key, the view key, the upload key (standard tier) | free |
 | **Total** | | **well under $1** |
 
 Things I deliberately stayed away from: NAT gateways, ElastiCache, provisioned
@@ -134,6 +139,7 @@ the tradeoffs.
 - [0006: Health reports written by Claude (Anthropic API, Bedrock optional)](docs/decisions/0006-reports-on-bedrock.md)
 - [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
 - [0008: Phone stats page on a Lambda Function URL](docs/decisions/0008-stats-page-on-a-function-url.md)
+- [0009: Upload drives from the phone](docs/decisions/0009-upload-from-the-phone.md)
 
 ## What I learned
 - **My real data proved my assumptions wrong.** I planned to watch short-term fuel

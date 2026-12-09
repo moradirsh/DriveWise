@@ -57,6 +57,8 @@ REPORT_SRC = REPO_ROOT / "lambdas" / "report"
 STATS_SRC = REPO_ROOT / "lambdas" / "stats"
 # Secret part of the stats page URL. Created by hand (infra/stats_url.sh), like the API key.
 STATS_KEY_PARAM = "/drivewise/stats-key"
+# View + upload link (ADR 0009). Separate key, so the emailed link can't upload.
+UPLOAD_KEY_PARAM = "/drivewise/upload-key"
 REPORT_PREFIX = "reports/"
 # US cross-region inference profiles (bedrock-runtime). Fallback is used only
 # when Opus 5.5 declines a request (ADR 0006).
@@ -392,7 +394,7 @@ class InfraStack(Stack):
             memory_size=256,
             timeout=Duration.seconds(15),
             environment={"TABLE_NAME": table.table_name, "DATA_BUCKET": raw_bucket.bucket_name,
-                         "STATS_KEY_PARAM": STATS_KEY_PARAM},
+                         "STATS_KEY_PARAM": STATS_KEY_PARAM, "UPLOAD_KEY_PARAM": UPLOAD_KEY_PARAM},
             log_group=stats_logs,
         )
         # Read-only: Query trips/summaries/BASE# (table + GSI1), list vehicle
@@ -409,8 +411,28 @@ class InfraStack(Stack):
         ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"],
-            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{STATS_KEY_PARAM}"],
+            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{p}"
+                       for p in (STATS_KEY_PARAM, UPLOAD_KEY_PARAM)],
         ))
+        # Uploads (ADR 0009): the Lambda never writes, but a presigned POST is
+        # only as strong as its signer, so the role needs PutObject on raw/.
+        # Each signed policy narrows that to raw/vehicle_id=<id>/, a size cap
+        # and 15 minutes. It still can't read or delete the CSVs.
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:PutObject"],
+            resources=[raw_bucket.arn_for_objects(f"{RAW_PREFIX}*")],
+        ))
+        # The phone posts files to S3 from the Function URL's page, so S3 must
+        # allow that origin (CORS). The exact URL can't be used here: it
+        # depends on the function, which depends on this bucket (a cycle). Any
+        # Lambda URL origin in this region is allowed instead. CORS only lets a
+        # browser read the response; every upload still needs a valid signature.
+        raw_bucket.add_cors_rule(
+            allowed_methods=[s3.HttpMethods.POST],
+            allowed_origins=[f"https://*.lambda-url.{self.region}.on.aws"],
+            allowed_headers=["*"],
+            max_age=3600,
+        )
         # Public HTTPS endpoint, free (billed as normal Lambda calls). Auth is
         # the key in the URL, checked before any read; see ADR 0008 for why
         # this and not IAM/Cognito.

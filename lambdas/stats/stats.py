@@ -13,9 +13,12 @@ Each chart plots the same one-point-per-trip values the baseline rules use
   - one plain-English sentence per chart ("within normal on 15 of 17 trips,
     holding level"), and an at-a-glance strip of every metric at the top
 
-The page is plain HTML + inline SVG: no JavaScript, no external requests,
-so it loads fast on a phone and can run under a strict Content-Security-Policy.
+The page is plain HTML + inline SVG with no external requests, so it loads
+fast on a phone and runs under a strict Content-Security-Policy. The only
+script is UPLOAD_JS, sent only with the upload key and allowed by its hash
+(ADR 0009).
 """
+import json
 from datetime import datetime, timedelta, timezone
 from html import escape
 from statistics import median
@@ -334,6 +337,58 @@ def _report_block(report):
             f'<p class="meta">{note}Flags come from fixed rules.</p></section>')
 
 
+# Sends each picked CSV straight to S3 with the signed POST fields. The S3 key
+# is built from the file name exactly like infra/upload_drives.sh, so ingest
+# sees raw/vehicle_id=<id>/date=YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS.csv.
+# The handler puts this script's sha256 in the CSP, so keep it a constant.
+UPLOAD_JS = r"""
+const f = document.getElementById("up"), out = document.getElementById("upmsg");
+f.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const files = [...f.elements.file.files];
+  if (!files.length) { out.textContent = "Pick one or more CSV files first."; return; }
+  const fields = JSON.parse(f.dataset.fields), prefix = f.dataset.prefix;
+  const btn = f.querySelector("button");
+  btn.disabled = true;
+  const ok = [], skipped = [], failed = [];
+  for (const [i, file] of files.entries()) {
+    const m = file.name.match(/^(\d{4}-\d{2}-\d{2})[_ ](\d{2}-\d{2}-\d{2})\.csv$/i);
+    if (!m) { skipped.push(file.name); continue; }
+    const fd = new FormData();
+    for (const k in fields) fd.append(k, fields[k]);
+    fd.append("key", prefix + "date=" + m[1] + "/" + m[1] + "_" + m[2] + ".csv");
+    fd.append("file", file);  // S3 requires the file to be the last field
+    out.textContent = "Uploading " + file.name + " (" + (i + 1) + " of " + files.length + ")...";
+    try {
+      const r = await fetch(f.action, { method: "POST", body: fd });
+      (r.ok ? ok : failed).push(file.name);
+    } catch (_) { failed.push(file.name); }
+  }
+  let msg = ok.length + " uploaded.";
+  if (skipped.length) msg += " Skipped (name isn't YYYY-MM-DD_HH-MM-SS.csv): " + skipped.join(", ") + ".";
+  if (failed.length) msg += " Failed: " + failed.join(", ") + ". Reload the page and try again.";
+  if (ok.length) msg += " New trips reach the charts in about a minute; the normal ranges update overnight.";
+  out.textContent = msg;
+  btn.disabled = false;
+  f.reset();
+});
+"""
+
+
+def _upload_block(upload):
+    if not upload:
+        return ""
+    return (f'<section class="card"><h2>Upload drives</h2>'
+            f'<form id="up" action="{escape(upload["url"])}" method="post" enctype="multipart/form-data" '
+            f'data-fields="{escape(json.dumps(upload["fields"]))}" data-prefix="{escape(upload["prefix"])}">'
+            '<input type="file" name="file" accept=".csv,text/csv" multiple> '
+            '<button type="submit">Upload</button></form>'
+            '<p id="upmsg" class="meta" aria-live="polite">Pick the CSVs from your Files folder. '
+            'The file name (YYYY-MM-DD_HH-MM-SS.csv) tells DriveWise the drive date. '
+            'Re-uploading a file is harmless.</p></section>'
+            f'<script>{UPLOAD_JS}</script>')
+
+
 CSS = """
 :root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--muted:#666;--grid:#e4e4e4;
 --series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666}
@@ -368,12 +423,17 @@ table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-
 .tile{background:var(--surface);border-radius:10px;padding:8px 10px;color:var(--text);text-decoration:none;display:block}
 .tname{display:block;font-size:12px;color:var(--muted)}.tval{display:block;font-weight:600;margin:2px 0 4px}
 .ok{color:var(--good)}.bad{color:var(--bad)}.info{color:var(--info)}
+form{margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input[type=file]{flex:1;min-width:0;font-size:14px}
+button{padding:8px 18px;border-radius:16px;border:0;background:var(--series);color:#fff;font-size:15px}
+button:disabled{opacity:.5}
 """
 
 
 def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=DEFAULT_RANGE,
-               link=lambda **kw: "?", vehicles=()):
-    """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key."""
+               link=lambda **kw: "?", vehicles=(), upload=None):
+    """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key.
+    upload = handler.upload_form() output to show the upload card, or None."""
     range_key = range_key if range_key in RANGES else DEFAULT_RANGE
     days = RANGES[range_key][1]
     version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
@@ -418,6 +478,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
         f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
         f'{overall}</header><nav>{nav}</nav>'
+        f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
         f'<h3>Engine</h3>{cards(engine, True)}'

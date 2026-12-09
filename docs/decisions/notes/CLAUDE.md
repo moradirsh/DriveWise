@@ -140,7 +140,9 @@ Next (roadmap revised 2026-11-14):
    deploy, `./stats_url.sh`, open on the phone, check the charts against real data (axis scaling,
    idle LTFT, battery cards), fix whatever looks off.
    Ideas queued (2026-12-07, owner to pick):
-   - NEXT (owner chose 2026-12-08): upload from the phone. Car Scanner exports a vertical CSV into a
+   - DONE 2026-12-08 (ADR 0009, not deployed yet): upload from the phone. Second key
+     /drivewise/upload-key (?u=), presigned POST, browser builds the raw/ key from the filename,
+     script pinned by CSP hash, bucket CORS POST from *.lambda-url.us-west-2.on.aws. Original plan: Car Scanner exports a vertical CSV into a
      folder in the iPhone Files app. Plan: "Upload" button on the stats page -> presigned S3 POST
      (browser uploads straight to S3, no 6 MB Lambda limit), scoped to one prefix, .csv, size cap,
      ~15 min. Open points: drive date (ingest reads it from the date= folder; upload to inbox/ and

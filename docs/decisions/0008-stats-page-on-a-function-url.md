@@ -53,7 +53,7 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    (`ssm:GetParameter` on that one parameter) and ends the email with the
    link. If the key is missing, the email goes out without it.
 6. **Plain HTML + SVG, strict headers.** There's no JavaScript and no external
-   requests. The page is sent with `Content-Security-Policy: default-src 'none'`,
+   requests. (Since ADR 0009, the upload page has one script, pinned by its hash.) The page is sent with `Content-Security-Policy: default-src 'none'`,
    `Referrer-Policy: no-referrer` (the key is in the URL), `no-store` and
    `noindex`. All text, including Claude's, is HTML-escaped.
 

@@ -380,7 +380,8 @@ def test_stats_lambda_config(template):
     assert p["Timeout"] <= 30
     env = p["Environment"]["Variables"]
     assert env["STATS_KEY_PARAM"] == "/drivewise/stats-key"
-    assert set(env) == {"TABLE_NAME", "DATA_BUCKET", "STATS_KEY_PARAM"}
+    assert env["UPLOAD_KEY_PARAM"] == "/drivewise/upload-key"
+    assert set(env) == {"TABLE_NAME", "DATA_BUCKET", "STATS_KEY_PARAM", "UPLOAD_KEY_PARAM"}
 
 
 def test_stats_has_one_function_url_without_iam_auth(template):
@@ -393,17 +394,32 @@ def test_stats_permissions_are_read_only_and_scoped(template):
     sts = _policy_statements(template, "StatsFn")
     actions = {a for st in sts for a in _actions(st)}
     assert {a for a in actions if a.startswith("dynamodb:")} == {"dynamodb:Query"}
-    assert not any(a.startswith(("s3:Put", "s3:Delete", "dynamodb:Put", "dynamodb:Batch",
+    assert not any(a.startswith(("s3:Delete", "dynamodb:Put", "dynamodb:Batch",
                                  "dynamodb:Delete", "dynamodb:Update", "sns:", "bedrock"))
                    for a in actions)
+    put = [st for st in sts if any(a.startswith("s3:Put") for a in _actions(st))]
+    assert [_actions(st) for st in put] == [["s3:PutObject"]]  # to sign uploads (ADR 0009)
+    assert "/raw/*" in str(put[0]["Resource"]) and "reports" not in str(put[0]["Resource"])
     get = [st for st in sts if "s3:GetObject" in _actions(st)]
     assert len(get) == 1 and "/reports/*" in str(get[0]["Resource"])  # never raw/ CSVs
     lst = [st for st in sts if "s3:ListBucket" in _actions(st)]
     assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*"]}}
     ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
-    assert len(ssm) == 1 and "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])
+    assert len(ssm) == 1
+    assert "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])
+    assert "parameter/drivewise/upload-key" in str(ssm[0]["Resource"])
     assert "anthropic-api-key" not in str(sts)  # the page can't read the model key
 
 
 def test_stats_url_is_an_output(template):
     assert "StatsFunctionUrl" in template.to_json()["Outputs"]
+
+
+def test_bucket_cors_allows_only_posts_from_lambda_urls(template):
+    template.has_resource_properties("AWS::S3::Bucket", {"CorsConfiguration": {"CorsRules": [
+        Match.object_like({"AllowedMethods": ["POST"],
+                           "AllowedOrigins": ["https://*.lambda-url.us-west-2.on.aws"]})]}})
+
+
+def test_report_cannot_read_the_upload_key(template):
+    assert "upload-key" not in str(_policy_statements(template, "ReportFn"))
