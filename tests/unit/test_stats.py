@@ -356,3 +356,33 @@ def test_upload_filename_rule_matches_upload_drives_sh():
         assert rule.match(name), name
     for name in ["drive.csv", "2026-11-07_14-53-58 2.csv", "2026-11-07_14-53-58.csv.txt", "x2026-11-07_14-53-58.csv"]:
         assert not rule.match(name), name
+
+
+# --- driving section ---
+
+def _with_driving(n=4):
+    its = items(n=n)
+    for i, it in enumerate(t for t in its if t["SK"].startswith("TRIP#")):
+        it["driving"] = {"distance_km": Decimal("80"), "duration_s": Decimal(str(600 if i == 0 else 3600)),
+                         "top_speed_kph": Decimal(str(120 + i * 10)), "hard_brakes": 1,
+                         "time_s": {"stopped": Decimal("360"), "city": Decimal("1800"),
+                                    "road": Decimal("720"), "highway": Decimal("720")}}
+    return its
+
+
+def test_driving_board_totals_top_speed_and_split():
+    body = call(table=FakeTable(_with_driving(), page_size=100), r="all")["body"]
+    for text in ["Trips</span><span class=\"tval\">4<", "320 km", "Top speed</span><span class=\"tval\">150 km/h",
+                 "Short trips</span><span class=\"tval\">1<", "Hard braking*</span><span class=\"tval\">4<"]:
+        assert text in body, text
+    assert "Stopped <b>10%</b>" in body and "Under 60 km/h <b>50%</b>" in body
+    assert "Distance per trip" in body and "Top speed per trip" in body
+
+
+def test_driving_board_without_stats_explains_why():
+    assert "No driving stats yet" in call()["body"]  # trips ingested before SUMMARY_VERSION 3
+
+
+def test_sections_use_the_column_grid():
+    body = call()["body"]
+    assert body.count('<div class="cols">') == 4  # engine, electrical, driving, context

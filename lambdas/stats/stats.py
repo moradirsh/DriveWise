@@ -358,9 +358,11 @@ def _driving_summary(trips, days, now):
     hours = sum(float(x["duration_s"]) for x in d) / 3600
     short = sum(float(x["duration_s"]) < SHORT_TRIP_S for x in d)
     brakes = sum(int(x.get("hard_brakes", 0)) for x in d)
+    top = max(float(x.get("top_speed_kph", 0)) for x in d)
     totals = {k: sum(float(x.get("time_s", {}).get(k, 0)) for x in d) for k, _ in SPLIT_LABELS}
     stats = [("Trips", f"{len(picked)}"), ("Distance", f"{km:,.0f} km"), ("Time", f"{hours:.1f} h"),
-             ("Avg trip", f"{km / len(picked):.0f} km"), ("Short trips", f"{short}"),
+             ("Avg trip", f"{km / len(picked):.0f} km"), ("Top speed", f"{top:.0f} km/h"),
+             ("Short trips", f"{short}"),
              ("Hard braking*", f"{brakes}")]
     cells = "".join(f'<div><span class="tname">{k}</span><span class="tval">{v}</span></div>' for k, v in stats)
     return (f'<section class="card"><h2>Driving</h2><div class="kpis">{cells}</div>'
@@ -461,7 +463,9 @@ CSS = """
 --muted:#9c9c9c;--grid:#2e2e2e;--series:#338ced;--band:#338ced;--good:#0aac23;--bad:#eb6263;--info:#9c9c9c;
 --c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05}}
 *{box-sizing:border-box}body{margin:0;font:15px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--text)}
-main{max-width:720px;margin:0 auto;padding:12px;overflow-wrap:anywhere}
+main{max-width:1180px;margin:0 auto;padding:12px;overflow-wrap:anywhere}
+.cols{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:10px;align-items:start}
+.cols .card{margin:0}
 header h1{font-size:20px;margin:8px 0 2px}.meta{color:var(--muted);font-size:13px}
 nav{display:flex;gap:6px;margin:10px 0;flex-wrap:wrap}
 nav a{padding:6px 12px;border-radius:16px;border:1px solid var(--grid);color:var(--text);text-decoration:none;font-size:14px}
@@ -489,7 +493,7 @@ table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-
 .tile{background:var(--surface);border-radius:10px;padding:8px 10px;color:var(--text);text-decoration:none;display:block}
 .tname{display:block;font-size:12px;color:var(--muted)}.tval{display:block;font-weight:600;margin:2px 0 4px}
 .ok{color:var(--good)}.bad{color:var(--bad)}.info{color:var(--info)}
-.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:8px 12px;margin:8px 0}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:8px 12px;margin:8px 0}
 .split{width:100%;height:14px;display:block;margin:4px 0}
 .seg{stroke:none}.s1{fill:var(--c1);background:var(--c1)}.s2{fill:var(--c2);background:var(--c2)}
 .s3{fill:var(--c3);background:var(--c3)}.s4{fill:var(--c4);background:var(--c4)}
@@ -534,8 +538,8 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
                     for v in vehicles if v != vehicle_id)
 
     def cards(metrics, monitored):
-        return "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
-                             units.get(m.param, ""), t0, t1, monitored) for m in metrics)
+        return '<div class="cols">' + "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
+                             units.get(m.param, ""), t0, t1, monitored) for m in metrics) + "</div>"
 
     tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
                     for m in bl.MONITORED)
@@ -559,7 +563,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'{_report_block(report)}'
         f'<h3>Engine</h3>{cards(engine, True)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
-        f'<h3>Driving</h3>{_driving_summary(committed, days, now)}{driving_cards}'
+        f'<h3>Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'
         f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
