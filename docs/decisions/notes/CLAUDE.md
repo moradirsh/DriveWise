@@ -170,5 +170,11 @@ Next (roadmap revised 2026-11-14):
    Driving section DONE (not deployed): ingest driving_stats() on TRIP (distance, moving time, avg
    moving speed, top speed held 2 samples, max rpm, time by speed band, hard brake/accel estimate),
    SUMMARY_VERSION 3 -> needs `./reprocess.sh mazda6` after deploy.
+   Also in v3: derived param rpm_per_kph (rpm / speed, speed <=3 s old, >=20 km/h). warm_highway =
+   top gear locked: 17.17-17.26 on 26/27 local trips (MAD 0.01). Transmission card on the page
+   (context). Candidate rule: floor ~0.3, direction up (tyre changes shift it 1-3%).
+   Nov 9/10 drives = all the usual sensors PLUS 35-47 extras (misfires, ATF temp, gear, lock-up,
+   torque, fuel level, tyre pressure, ABS wheel speeds) but speed only every 2.7-3.4 s vs 1.8 s:
+   looks like a "log everything" sensor selection, not a different profile.
 7. A30M ingest mapping, maybe?? depends we'll have to see data metrics and other factors that can 
    be extracted from it. 

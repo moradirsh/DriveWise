@@ -385,4 +385,15 @@ def test_driving_board_without_stats_explains_why():
 
 def test_sections_use_the_column_grid():
     body = call()["body"]
-    assert body.count('<div class="cols">') == 4  # engine, electrical, driving, context
+    assert body.count('<div class="cols">') == 5  # engine, transmission, electrical, driving, context
+
+
+def test_transmission_card_from_derived_ratio():
+    its = items()
+    for t in [i for i in its if i["SK"].startswith("TRIP#")]:
+        its.append({"PK": t["PK"], "SK": f"SUM#{t['trip_id']}#rpm_per_kph", "trip_id": t["trip_id"],
+                    "parameter": "rpm_per_kph", "unit": "rpm/kph", "start": t["start"], "summary_version": 2,
+                    "windows": {"warm_highway": {"count": Decimal(200), "median": Decimal("17.24")}},
+                    "GSI1PK": f"{t['PK']}#PARAM#rpm_per_kph", "GSI1SK": t["start"]})
+    body = call(table=FakeTable(its, page_size=100))["body"]
+    assert "Top-gear RPM per km/h, highway" in body and "Latest 17.2 rpm per km/h" in body

@@ -67,7 +67,19 @@ TITLES.update({"distance_km@trip": "Distance per trip", "top_speed_kph@trip": "T
 SPLIT_LABELS = (("stopped", "Stopped"), ("city", "Under 60"), ("road", "60-100"), ("highway", "Over 100"))
 SHORT_TRIP_S = 15 * 60  # short trips don't fully recharge the battery
 
-CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT})
+# Transmission: no transmission sensors are logged by default, so this is
+# derived (ingest's rpm_per_kph). Context until a rule is chosen for it.
+TRANSMISSION = [
+    bl.Metric("rpm_per_kph", "warm_highway", floor=0,
+              why="Engine RPM divided by speed during steady highway driving, i.e. top gear with the "
+                  "torque converter locked. It stays almost constant on a healthy transmission; "
+                  "slipping makes it rise. New or worn tyres also shift it slightly (speed comes "
+                  "from wheel rotation)."),
+]
+TITLES["rpm_per_kph@warm_highway"] = "Top-gear RPM per km/h, highway"
+
+CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT}
+                      | {m.param for m in TRANSMISSION})
 
 SHORT = {
     "ltft_b1_pct@warm_cruise": "Fuel trim · cruise",
@@ -79,7 +91,7 @@ SHORT = {
     "battery_soc_pct@all": "Battery charge",
 }
 
-UNIT_LABEL = {"degC": "°C", "%": "%", "V": "V", "mOhm": "mΩ"}
+UNIT_LABEL = {"degC": "°C", "%": "%", "V": "V", "mOhm": "mΩ", "rpm/kph": "rpm per km/h"}
 
 # Chart geometry (SVG user units; the SVG scales to the card width).
 W, H = 360, 170
@@ -517,7 +529,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
     units = _units(summaries)
 
     all_points = {}
-    for m in list(bl.MONITORED) + CONTEXT:
+    for m in list(bl.MONITORED) + CONTEXT + TRANSMISSION:
         pts = [(_parse(t), v) for t, v in bl.trip_points(trips, summaries, m, version)]
         if days:
             pts = [(t, v) for t, v in pts if t >= now - timedelta(days=days)]
@@ -562,6 +574,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
         f'<h3>Engine</h3>{cards(engine, True)}'
+        f'<h3>Transmission</h3>{cards(TRANSMISSION, False)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
         f'<h3>Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'
         f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'

@@ -25,7 +25,14 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats on TRIP
+SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats on TRIP, + rpm_per_kph
+
+# Derived parameter rpm_per_kph = engine rpm / vehicle speed. Fixed for each gear
+# when the torque converter is locked, so in warm_highway (steady top gear) it is
+# a transmission health signal: slipping makes it rise. Needs speed read within
+# RATIO_MAX_AGE_S of the rpm reading, and enough speed for a stable ratio.
+RATIO_MIN_KPH = 20.0
+RATIO_MAX_AGE_S = 3
 
 # Driving stats. Speed is logged about every 1.6 s, so:
 MAX_GAP_S = 10            # a longer gap is a logging dropout: not counted as time or distance
@@ -69,6 +76,14 @@ def summarize_trip(readings):
     coolant = _Series(by_param.get("coolant_temp_c", []))
     speed = _Series(by_param.get("speed_kph", []))
     rpm = _Series(by_param.get("rpm", []))
+
+    ratio = []
+    for t, v in by_param.get("rpm", []):
+        s = speed.asof(t)
+        if s is not None and s[1] >= RATIO_MIN_KPH and t - speed.t[s[0]] <= RATIO_MAX_AGE_S * 1000:
+            ratio.append((t, v / s[1]))
+    if ratio:
+        by_param["rpm_per_kph"], units["rpm_per_kph"] = ratio, "rpm/kph"
 
     out = {}
     for param, pts in by_param.items():

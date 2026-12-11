@@ -36,7 +36,13 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    charts for distance and top speed. These come from `driving_stats()` in
    ingest (SUMMARY_VERSION 3), are stored on each TRIP item, and are never
    judged. Hard braking is an estimate, because speed is only logged about
-   every 1.6 s. At the top
+   every 1.6 s.
+   A **Transmission** section shows a derived signal, since no transmission
+   sensors are logged by default: engine RPM divided by speed during steady
+   highway driving (`rpm_per_kph`, warm_highway). That's top gear with the
+   torque converter locked. On my car it's 17.17-17.26 on 26 of 27 trips;
+   slipping would push it up. New or worn tires shift it by 1-3%. It's
+   context for now, and a candidate rule. At the top
    there's a strip of tiles, one per monitored metric (status, latest value,
    a sparkline), and each tile jumps to its chart.
    Each chart has a plain-English sentence ("Within normal on 15 of 17 trips,

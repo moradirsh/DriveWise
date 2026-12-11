@@ -105,3 +105,23 @@ def test_implausible_samples_and_missing_speed():
     assert driving_stats([r(0, "rpm", 800)]) is None
     d = driving_stats(speeds(50, 50) + [r(1, "speed_kph", 300), r(0, "rpm", 9000), r(1, "rpm", 3000)])
     assert d["top_speed_kph"] == 50 and d["max_rpm"] == 3000
+
+
+# --- rpm per km/h (transmission signal, SUMMARY_VERSION 3) ---
+
+def _highway(rpm_value, n=10):
+    rs = []
+    for i in range(n):
+        rs += [r(i, "coolant_temp_c", 88), r(i, "speed_kph", 120), r(i, "rpm", rpm_value)]
+    return rs
+
+
+def test_rpm_per_kph_lands_in_highway_window():
+    w = summarize_trip(_highway(2069))["rpm_per_kph"]["windows"]
+    assert abs(w["warm_highway"]["median"] - 2069 / 120) < 1e-9
+
+
+def test_rpm_per_kph_skips_slow_and_stale_speed():
+    rs = [r(0, "speed_kph", 10), r(0, "rpm", 900),      # too slow for a stable ratio
+          r(10, "speed_kph", 100), r(15, "rpm", 1700)]  # speed reading 5 s old
+    assert "rpm_per_kph" not in summarize_trip(rs)
