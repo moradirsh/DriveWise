@@ -27,3 +27,6 @@ sample-data/*.csv
 # Local-only notes and editor settings
 CODE_MAP.txt
 .vscode/
+
+# Notes
+docs/decisions/notes/CLAUDE.md
