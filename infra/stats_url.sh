@@ -28,3 +28,7 @@ get() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Va
 
 echo "View (emailed):        ${URL}?k=$(get /drivewise/stats-key)"
 echo "Upload (home screen):  ${URL}?u=$(get /drivewise/upload-key)"
+echo
+echo "These links are only shown here, nothing is emailed. Copy the Upload link to your"
+echo "phone (AirDrop/text it to yourself) and Add to Home Screen. Report emails include"
+echo "the View link at the bottom."

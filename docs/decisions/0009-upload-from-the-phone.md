@@ -1,6 +1,6 @@
 # 0009: Upload drives from the phone
 
-Status: accepted (2026-12-08)
+Status: accepted, deployed and used from my iPhone (2026-12-08)
 
 ## Context
 Uploading a drive took three steps: get the CSV off the phone, put it into

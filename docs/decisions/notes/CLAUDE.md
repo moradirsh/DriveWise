@@ -140,7 +140,10 @@ Next (roadmap revised 2026-11-14):
    deploy, `./stats_url.sh`, open on the phone, check the charts against real data (axis scaling,
    idle LTFT, battery cards), fix whatever looks off.
    Ideas queued (2026-12-07, owner to pick):
-   - DONE 2026-12-08 (ADR 0009, not deployed yet): upload from the phone. Second key
+   - DONE 2026-12-08 (ADR 0009, deployed; owner uploaded from the iPhone home-screen link): upload
+     from the phone. Gotchas hit while deploying: stats_url.sh only PRINTS links (nothing emailed);
+     the emailed ?k= link has no upload card, use the ?u= one; a leftover PendingConfirmation SNS
+     sub on AlertsTopic after a resend is harmless (expires in 3 days). Deploys don't send email. Second key
      /drivewise/upload-key (?u=), presigned POST, browser builds the raw/ key from the filename,
      script pinned by CSP hash, bucket CORS POST from *.lambda-url.us-west-2.on.aws. Original plan: Car Scanner exports a vertical CSV into a
      folder in the iPhone Files app. Plan: "Upload" button on the stats page -> presigned S3 POST
@@ -156,5 +159,16 @@ Next (roadmap revised 2026-11-14):
    - Winter watch: first cold months may shift coolant/LTFT; check for false flags before trusting
      the thresholds (REFERENCE_MAX=30 should adapt within ~3 weeks).
    - Cleanup: lambdas/detect/ is empty; aggregate.py is unused by the pipeline.
+6c. 2026-12-10: sensor review of 27 local drives -> candidates for new rules (owner sets thresholds):
+   fuel rail pressure @warm_idle (3060 kPa, MAD 30, 30 kPa steps, not weather-linked; HPFP wear) and
+   O2 B1S2 V @warm_cruise (0.74 V, MAD 0.01, direction down; cat ageing). Oil temp stays context
+   (r=0.89 with ambient). Knock retard @highway maybe context. Misfire counters + ATF/gear/lock-up
+   only appeared on Nov 10 / Nov 9 (different Car Scanner connection profile?). Owner uses the
+   "SkyActiv" profile; TODO owner records ~2 min idle with each profile (SkyActiv, OBD-2, OBD-2 AT)
+   so we can diff sensor lists, then pick one with misfires + transmission data.
+   Page sections planned: Engine, Electrical, Transmission (if data), Driving.
+   Driving section DONE (not deployed): ingest driving_stats() on TRIP (distance, moving time, avg
+   moving speed, top speed held 2 samples, max rpm, time by speed band, hard brake/accel estimate),
+   SUMMARY_VERSION 3 -> needs `./reprocess.sh mazda6` after deploy.
 7. A30M ingest mapping, maybe?? depends we'll have to see data metrics and other factors that can 
    be extracted from it. 

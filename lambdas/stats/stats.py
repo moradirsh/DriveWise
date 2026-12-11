@@ -55,6 +55,18 @@ CONTEXT = [
               why="Outside temperature, for context: cold weather shifts temperatures and trims."),
 ]
 
+# Driving section: per-trip numbers from TRIP items (ingest's driving_stats),
+# not sensor summaries. Shown for context, never judged.
+DRIVING = [
+    bl.Metric("distance_km", "trip", floor=0,
+              why="Distance of each trip, worked out from speed over time."),
+    bl.Metric("top_speed_kph", "trip", floor=0,
+              why="Highest speed held for at least two readings in a row (one glitchy reading can't set it)."),
+]
+TITLES.update({"distance_km@trip": "Distance per trip", "top_speed_kph@trip": "Top speed per trip"})
+SPLIT_LABELS = (("stopped", "Stopped"), ("city", "Under 60"), ("road", "60-100"), ("highway", "Over 100"))
+SHORT_TRIP_S = 15 * 60  # short trips don't fully recharge the battery
+
 CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT})
 
 SHORT = {
@@ -276,7 +288,7 @@ def _status_chip(base, n_points):
     return '<span class="chip info">No data yet</span>'
 
 
-def _card(metric, points, base, unit, t0, t1, monitored):
+def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
     title = TITLES.get(metric.name, metric.name)
     band, facts = None, []
     b = (base or {}).get("baseline")
@@ -295,7 +307,7 @@ def _card(metric, points, base, unit, t0, t1, monitored):
     chip = _status_chip(base, len(points)) if monitored else '<span class="chip info">Context</span>'
     rows = "".join(f"<tr><td>{t:%Y-%m-%d %H:%M}</td><td>{_fmt(v)} {escape(unit)}</td></tr>"
                    for t, v in reversed(points))
-    trend = trend_line(points)
+    trend = trend_line(points) if show_trend else None
     return (f'<section class="card" id="{_anchor(metric.name)}"><div class="head">'
             f'<h2>{escape(title)}</h2>{chip}</div>'
             f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}</p>'
@@ -303,6 +315,58 @@ def _card(metric, points, base, unit, t0, t1, monitored):
             f'{svg_chart(points, t0, t1, band, limits, unit, title, trend)}'
             f'<details><summary>What is this? / data</summary><p>{escape(metric.why)}</p>'
             f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></details></section>')
+
+
+def _driving_points(trips, key, days, now):
+    pts = []
+    for t in trips:
+        d = t.get("driving")
+        if d and d.get(key) is not None:
+            when = _parse(t["start"])
+            if not days or when >= now - timedelta(days=days):
+                pts.append((when, float(d[key])))
+    return sorted(pts)
+
+
+def _split_bar(totals):
+    """One horizontal bar: share of driving time per speed band, with a legend."""
+    whole = sum(totals.values())
+    if whole <= 0:
+        return ""
+    x, segs, legend = 0.0, [], []
+    for i, (key, label) in enumerate(SPLIT_LABELS, start=1):
+        share = totals.get(key, 0) / whole
+        if share > 0:
+            segs.append(f'<rect class="seg s{i}" x="{x:.2f}" y="0" width="{max(share * 100 - 0.6, 0.3):.2f}" '
+                        f'height="10" rx="2"><title>{label} km/h: {share:.0%}</title></rect>')
+        legend.append(f'<span><i class="sw s{i}"></i>{label}{" km/h" if key != "stopped" else ""} '
+                      f'<b>{share:.0%}</b></span>')
+        x += share * 100
+    return ('<svg class="split" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" '
+            'aria-label="Share of driving time by speed">' + "".join(segs) + "</svg>"
+            f'<p class="legend">{"".join(legend)}</p>')
+
+
+def _driving_summary(trips, days, now):
+    picked = [t for t in trips if t.get("driving")
+              and (not days or _parse(t["start"]) >= now - timedelta(days=days))]
+    if not picked:
+        return ('<section class="card"><h2>Driving</h2><p class="empty">No driving stats yet '
+                '(trips get them when they are ingested or reprocessed).</p></section>')
+    d = [t["driving"] for t in picked]
+    km = sum(float(x["distance_km"]) for x in d)
+    hours = sum(float(x["duration_s"]) for x in d) / 3600
+    short = sum(float(x["duration_s"]) < SHORT_TRIP_S for x in d)
+    brakes = sum(int(x.get("hard_brakes", 0)) for x in d)
+    totals = {k: sum(float(x.get("time_s", {}).get(k, 0)) for x in d) for k, _ in SPLIT_LABELS}
+    stats = [("Trips", f"{len(picked)}"), ("Distance", f"{km:,.0f} km"), ("Time", f"{hours:.1f} h"),
+             ("Avg trip", f"{km / len(picked):.0f} km"), ("Short trips", f"{short}"),
+             ("Hard braking*", f"{brakes}")]
+    cells = "".join(f'<div><span class="tname">{k}</span><span class="tval">{v}</span></div>' for k, v in stats)
+    return (f'<section class="card"><h2>Driving</h2><div class="kpis">{cells}</div>'
+            f'<p class="meta">Time by speed</p>{_split_bar(totals)}'
+            '<p class="meta">Short trip = under 15 minutes (too short to fully recharge the battery). '
+            '*Estimated from speed readings about 1.6 s apart, so it misses short, sharp stops.</p></section>')
 
 
 def _tile(metric, points, base, unit):
@@ -391,9 +455,11 @@ def _upload_block(upload):
 
 CSS = """
 :root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--muted:#666;--grid:#e4e4e4;
---series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666}
+--series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666;
+--c1:#257de0;--c2:#f47230;--c3:#00b894;--c4:#f2a600}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111;--surface:#191919;--text:#efefef;
---muted:#9c9c9c;--grid:#2e2e2e;--series:#338ced;--band:#338ced;--good:#0aac23;--bad:#eb6263;--info:#9c9c9c}}
+--muted:#9c9c9c;--grid:#2e2e2e;--series:#338ced;--band:#338ced;--good:#0aac23;--bad:#eb6263;--info:#9c9c9c;
+--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05}}
 *{box-sizing:border-box}body{margin:0;font:15px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--text)}
 main{max-width:720px;margin:0 auto;padding:12px;overflow-wrap:anywhere}
 header h1{font-size:20px;margin:8px 0 2px}.meta{color:var(--muted);font-size:13px}
@@ -423,6 +489,12 @@ table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-
 .tile{background:var(--surface);border-radius:10px;padding:8px 10px;color:var(--text);text-decoration:none;display:block}
 .tname{display:block;font-size:12px;color:var(--muted)}.tval{display:block;font-weight:600;margin:2px 0 4px}
 .ok{color:var(--good)}.bad{color:var(--bad)}.info{color:var(--info)}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:8px 12px;margin:8px 0}
+.split{width:100%;height:14px;display:block;margin:4px 0}
+.seg{stroke:none}.s1{fill:var(--c1);background:var(--c1)}.s2{fill:var(--c2);background:var(--c2)}
+.s3{fill:var(--c3);background:var(--c3)}.s4{fill:var(--c4);background:var(--c4)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;margin:4px 0 8px}
+.legend b{font-weight:600}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 form{margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 input[type=file]{flex:1;min-width:0;font-size:14px}
 button{padding:8px 18px;border-radius:16px;border:0;background:var(--series);color:#fff;font-size:15px}
@@ -467,6 +539,10 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
 
     tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
                     for m in bl.MONITORED)
+    driving_cards = "".join(
+        _card(m, _driving_points(committed, m.param, days, now), None,
+              {"distance_km": "km", "top_speed_kph": "km/h"}[m.param], t0, t1, False, show_trend=False)
+        for m in DRIVING)
     engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
     last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
@@ -483,6 +559,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'{_report_block(report)}'
         f'<h3>Engine</h3>{cards(engine, True)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
+        f'<h3>Driving</h3>{_driving_summary(committed, days, now)}{driving_cards}'
         f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '

@@ -8,6 +8,10 @@ Cruise and highway are separate because engine load (and so fuel trim) differs.
 
 SUMMARY_VERSION goes up whenever the output changes meaning (windows,
 thresholds). Ingest re-summarizes trips stored with an older version.
+
+driving_stats() is separate: one set of trip-level numbers about how the car
+was driven (distance, speeds, time split, hard braking), stored on the TRIP
+item. Shown on the stats page, never judged by the baseline rules.
 Context (coolant, speed, rpm) is matched "as-of": the latest context sample at
 or before the reading, ignored if older than CONTEXT_MAX_AGE_S.
 """
@@ -21,7 +25,17 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 2  # 1: all/idle/cruise; 2: + warm_highway
+SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats on TRIP
+
+# Driving stats. Speed is logged about every 1.6 s, so:
+MAX_GAP_S = 10            # a longer gap is a logging dropout: not counted as time or distance
+MAX_PLAUSIBLE_KPH = 200   # above this a speed sample is treated as a glitch
+MAX_PLAUSIBLE_RPM = 8000
+# Hard braking/acceleration: speed change between two samples at most 3 s apart.
+# Averaging over 1-3 s hides short peaks, so these are conservative estimates.
+HARD_EVENT_KPH_PER_S = 11.0  # ~0.31 g, a common "hard braking" threshold
+HARD_EVENT_MAX_DT_S = 3.0
+SPEED_BANDS = (("stopped", 0, 3), ("city", 3, 60), ("road", 60, 100), ("highway", 100, None))
 CONTEXT_MAX_AGE_S = 10
 
 
@@ -83,3 +97,53 @@ def summarize_trip(readings):
         out[param] = {"unit": units[param],
                       "windows": {k: _stats(v) for k, v in windows.items() if v}}
     return out
+
+
+def _band(kph):
+    for name, lo, hi in SPEED_BANDS:
+        if kph >= lo and (hi is None or kph < hi):
+            return name
+    return SPEED_BANDS[0][0]
+
+
+def driving_stats(readings):
+    """Trip-level driving numbers from speed (and rpm), or None without enough speed data.
+
+    Distance integrates speed over time (trapezoids); time in each speed band is
+    the gap after each sample. Gaps over MAX_GAP_S are skipped, not filled in.
+    """
+    speed = sorted((r["timestamp_ms"], r["value"]) for r in readings
+                   if r["parameter"] == "speed_kph" and r["value"] is not None
+                   and 0 <= r["value"] <= MAX_PLAUSIBLE_KPH)
+    if len(speed) < 2:
+        return None
+    rpm = [r["value"] for r in readings if r["parameter"] == "rpm" and r["value"] is not None
+           and 0 <= r["value"] <= MAX_PLAUSIBLE_RPM]
+
+    distance_km, bands = 0.0, {name: 0.0 for name, _, _ in SPEED_BANDS}
+    hard_brakes = hard_accels = 0
+    top = 0.0  # highest speed held for two samples in a row, so one glitch can't set it
+    for (t0, v0), (t1, v1) in zip(speed, speed[1:]):
+        dt = (t1 - t0) / 1000
+        if not 0 < dt <= MAX_GAP_S:
+            continue
+        distance_km += (v0 + v1) / 2 * dt / 3600
+        top = max(top, min(v0, v1))
+        bands[_band(v0)] += dt
+        if dt <= HARD_EVENT_MAX_DT_S:
+            rate = (v1 - v0) / dt
+            hard_brakes += rate <= -HARD_EVENT_KPH_PER_S
+            hard_accels += rate >= HARD_EVENT_KPH_PER_S
+    counted_s = sum(bands.values())
+    moving_s = counted_s - bands["stopped"]
+    return {
+        "distance_km": distance_km,
+        "duration_s": counted_s,
+        "moving_s": moving_s,
+        "avg_moving_kph": distance_km / (moving_s / 3600) if moving_s > 0 else 0.0,
+        "top_speed_kph": top,
+        "max_rpm": max(rpm) if rpm else None,
+        "time_s": bands,
+        "hard_brakes": hard_brakes,
+        "hard_accels": hard_accels,
+    }

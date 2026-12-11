@@ -59,3 +59,49 @@ def test_implausible_speed_is_ignored():
     rs = _steady(0, 250) + [r(2, "stft_b1_pct", 3)]
     w = summarize_trip(rs)["stft_b1_pct"]["windows"]
     assert "warm_highway" not in w and "warm_cruise" not in w
+
+
+# --- driving stats (trip level, SUMMARY_VERSION 3) ---
+
+from lambdas.ingest.trip_summary import driving_stats
+
+
+def speeds(*kph, every_s=1, start=0):
+    return [r(start + i * every_s, "speed_kph", v) for i, v in enumerate(kph)]
+
+
+def test_distance_and_time_split():
+    # 0 -> 36 km/h, then 1 hour... keep it small: 10 s at a steady 36 km/h = 100 m
+    d = driving_stats(speeds(*[36] * 11))
+    assert abs(d["distance_km"] - 0.1) < 1e-9
+    assert d["duration_s"] == 10 and d["time_s"]["city"] == 10 and d["moving_s"] == 10
+    assert abs(d["avg_moving_kph"] - 36) < 1e-9
+
+
+def test_stopped_time_is_not_moving_time():
+    d = driving_stats(speeds(0, 0, 0, 50, 50))
+    assert d["time_s"]["stopped"] == 3 and d["moving_s"] == 1
+
+
+def test_logging_gaps_are_skipped_not_filled():
+    rs = speeds(100, 100) + speeds(100, 100, start=60)  # 58 s dropout in the middle
+    d = driving_stats(rs)
+    assert d["duration_s"] == 2 and abs(d["distance_km"] - 2 * 100 / 3600) < 1e-9
+
+
+def test_top_speed_ignores_a_one_sample_glitch():
+    d = driving_stats(speeds(100, 100, 190, 100, 120, 120))
+    assert d["top_speed_kph"] == 120
+
+
+def test_hard_braking_and_acceleration_estimates():
+    d = driving_stats(speeds(80, 60, 60, 75, 75))  # -20 km/h in 1 s, then +15 km/h in 1 s
+    assert d["hard_brakes"] == 1 and d["hard_accels"] == 1
+    gentle = driving_stats(speeds(80, 75, 70, 65))
+    assert gentle["hard_brakes"] == 0
+
+
+def test_implausible_samples_and_missing_speed():
+    assert driving_stats([r(0, "rpm", 800)]) is None
+    d = driving_stats(speeds(50, 50) + [r(1, "speed_kph", 300), r(0, "rpm", 9000), r(1, "rpm", 3000)])
+    assert d["top_speed_kph"] == 50 and d["max_rpm"] == 3000

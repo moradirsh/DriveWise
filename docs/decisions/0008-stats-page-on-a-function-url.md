@@ -29,7 +29,14 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    it), then one chart per monitored metric (fuel trim at cruise, highway and
    idle, coolant, charging voltage, battery resistance and state of charge).
    After those come context charts the rules don't judge (oil, intake and
-   outside temperature). Ranges are 30 / 90 days, 1 year, or all. At the top
+   outside temperature). Ranges are 30 / 90 days, 1 year, or all.
+   A **Driving** section (added 2026-12-10) shows trips, distance, time, average
+   trip, short trips (under 15 minutes, which matter for the battery) and an
+   estimated hard-braking count, plus a bar of time by speed band and per-trip
+   charts for distance and top speed. These come from `driving_stats()` in
+   ingest (SUMMARY_VERSION 3), are stored on each TRIP item, and are never
+   judged. Hard braking is an estimate, because speed is only logged about
+   every 1.6 s. At the top
    there's a strip of tiles, one per monitored metric (status, latest value,
    a sparkline), and each tile jumps to its chart.
    Each chart has a plain-English sentence ("Within normal on 15 of 17 trips,

@@ -55,6 +55,10 @@ def test_ingest_writes_summaries_and_trip(tmp_path):
     assert sum(s.startswith("TRIP#") for s in sks) == 1
     assert sum(s.startswith("SUM#") for s in sks) == res["params"] > 5
     assert not list(tmp_path.iterdir())  # temp file cleaned up
+    [trip] = [it for (_, sk), it in t.items.items() if sk.startswith("TRIP#")]
+    d = trip["driving"]  # trip-level driving stats (SUMMARY_VERSION 3), stored as Decimals
+    assert d["distance_km"] > 0 and d["top_speed_kph"] > 0 and set(d["time_s"]) == {
+        "stopped", "city", "road", "highway"}
 
 
 def test_duplicate_upload_is_noop(tmp_path):
