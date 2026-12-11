@@ -396,4 +396,13 @@ def test_transmission_card_from_derived_ratio():
                     "windows": {"warm_highway": {"count": Decimal(200), "median": Decimal("17.24")}},
                     "GSI1PK": f"{t['PK']}#PARAM#rpm_per_kph", "GSI1SK": t["start"]})
     body = call(table=FakeTable(its, page_size=100))["body"]
-    assert "Top-gear RPM per km/h, highway" in body and "Latest 17.2 rpm per km/h" in body
+    assert "Top-gear RPM per km/h, highway" in body and "Latest 17.24 rpm per km/h" in body
+
+
+def test_info_opens_as_a_popover_not_an_expanding_section():
+    body = call()["body"]
+    assert "<details" not in body
+    assert 'popovertarget="pop-m-ltft-b1-pct-warm-cruise"' in body
+    assert 'id="pop-m-ltft-b1-pct-warm-cruise" popover>' in body
+    assert body.count(" popover>") == body.count('class="more"')  # one panel per button
+    assert "<script" not in body  # native popover: still no JavaScript on the view page

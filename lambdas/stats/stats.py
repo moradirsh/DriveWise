@@ -108,6 +108,15 @@ def _fmt(v):
     return f"{v:.1f}"
 
 
+# Metrics whose meaningful changes are smaller than 0.1 get more decimals.
+DECIMALS = {"rpm_per_kph": 2}
+
+
+def _fmt_for(param, v):
+    d = DECIMALS.get(param)
+    return f"{v:.{d}f}" if d else _fmt(v)
+
+
 def _nice_ticks(lo, hi, n=4):
     """About n round-number ticks covering lo..hi."""
     span = hi - lo
@@ -265,7 +274,7 @@ def describe(metric, points, base, unit, band, trend):
         parts.append(f"Still learning what's normal ({len(points)} trips so far)")
     else:
         lo, hi = min(v for _, v in points), max(v for _, v in points)
-        parts.append(f"Ranged {_fmt(lo)} to {_fmt(hi)} {unit} over {len(points)} trips")
+        parts.append(f"Ranged {_fmt_for(metric.param, lo)} to {_fmt_for(metric.param, hi)} {unit} over {len(points)} trips")
 
     if trend:
         per_month = trend[0] * bl.TREND_HORIZON_DAYS
@@ -309,7 +318,7 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
         band = (center - thr, center + thr, center)
         facts.append(f"Normal {_fmt(center)} ± {_fmt(thr)} {unit}")
     if points:
-        facts.append(f"Latest {_fmt(points[-1][1])} {unit}")
+        facts.append(f"Latest {_fmt_for(metric.param, points[-1][1])} {unit}")
     limits = (metric.low, metric.high) if monitored else (None, None)
     if any(lim is not None for lim in limits):
         lo_txt = f"{_fmt(metric.low)}" if metric.low is not None else ""
@@ -317,7 +326,7 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
         facts.append(f"Limits {lo_txt} to {hi_txt} {unit}" if lo_txt and hi_txt
                      else f"Limit {'≥ ' + lo_txt if lo_txt else '≤ ' + hi_txt} {unit}")
     chip = _status_chip(base, len(points)) if monitored else '<span class="chip info">Context</span>'
-    rows = "".join(f"<tr><td>{t:%Y-%m-%d %H:%M}</td><td>{_fmt(v)} {escape(unit)}</td></tr>"
+    rows = "".join(f"<tr><td>{t:%Y-%m-%d %H:%M}</td><td>{_fmt_for(metric.param, v)} {escape(unit)}</td></tr>"
                    for t, v in reversed(points))
     trend = trend_line(points) if show_trend else None
     return (f'<section class="card" id="{_anchor(metric.name)}"><div class="head">'
@@ -325,8 +334,7 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
             f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}</p>'
             f'<p class="facts">{escape(" · ".join(facts))}</p>'
             f'{svg_chart(points, t0, t1, band, limits, unit, title, trend)}'
-            f'<details><summary>What is this? / data</summary><p>{escape(metric.why)}</p>'
-            f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></details></section>')
+            f'{_info_popover(metric, title, rows)}</section>')
 
 
 def _driving_points(trips, key, days, now):
@@ -396,6 +404,18 @@ def _tile(metric, points, base, unit):
             f'<span class="tname">{escape(SHORT.get(metric.name, metric.name))}</span>'
             f'<span class="tval"><span class="{cls}">{icon}</span> {escape(latest)}</span>'
             f'{sparkline(points, band, status == "flagged")}</a>')
+
+
+def _info_popover(metric, title, rows):
+    """Explanation + data table in a native popover (HTML popover attribute):
+    it opens over the page instead of pushing the layout down, closes on a tap
+    outside, and needs no JavaScript, so the view page stays script-free."""
+    pid = "pop-" + _anchor(metric.name)
+    return (f'<button class="more" type="button" popovertarget="{pid}">What is this? / data</button>'
+            f'<div class="pop" id="{pid}" popover><div class="pophead"><h2>{escape(title)}</h2>'
+            f'<button class="close" type="button" popovertarget="{pid}" popovertargetaction="hide" '
+            f'aria-label="Close">✕</button></div><p>{escape(metric.why)}</p>'
+            f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></div>')
 
 
 def _report_block(report):
@@ -494,7 +514,14 @@ svg{width:100%;height:auto;display:block}
 .limit{stroke:var(--bad);stroke-width:1;stroke-dasharray:5 4;opacity:.7}
 .line{fill:none;stroke:var(--series);stroke-width:2;opacity:.35}
 .dot{fill:var(--series);stroke:var(--surface);stroke-width:2}.dot.out{fill:var(--bad)}
-details{margin-top:6px;font-size:13px}summary{color:var(--muted);cursor:pointer}
+.more{background:none;border:0;padding:4px 0;margin-top:4px;color:var(--muted);font-size:13px;cursor:pointer}
+.more::before{content:"ⓘ ";}
+.pop{border:0;border-radius:14px;padding:14px 16px;width:min(420px,92vw);max-height:75vh;overflow:auto;
+background:var(--surface);color:var(--text);font-size:14px;box-shadow:0 10px 40px rgba(0,0,0,.35)}
+.pop::backdrop{background:rgba(0,0,0,.45)}
+.pophead{display:flex;justify-content:space-between;align-items:center;gap:8px;position:sticky;top:-14px;
+background:var(--surface);padding:4px 0}
+.close{background:none;border:0;color:var(--muted);font-size:18px;padding:4px 8px;cursor:pointer}
 table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-align:left}
 .empty{color:var(--muted);font-size:13px}
 .says{margin:6px 0 2px}
