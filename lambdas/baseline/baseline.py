@@ -58,6 +58,7 @@ class Metric:
     low: float | None = None   # fixed limits, checked even without a baseline
     high: float | None = None
     why: str = ""
+    stat: str = "median"     # which per-trip window stat is the data point ("mean" for 0/100 flags like lock-up)
 
     @property
     def name(self):
@@ -111,7 +112,7 @@ def trip_points(trips, summaries, metric, version):
         w = s.get("windows", {}).get(metric.window)
         if not w or int(w["count"]) < MIN_SAMPLES:
             continue
-        points.append((committed[s["trip_id"]], float(w["median"])))
+        points.append((committed[s["trip_id"]], float(w[metric.stat])))
     return sorted(points)
 
 

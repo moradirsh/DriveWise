@@ -67,19 +67,40 @@ TITLES.update({"distance_km@trip": "Distance per trip", "top_speed_kph@trip": "T
 SPLIT_LABELS = (("stopped", "Stopped"), ("city", "Under 60"), ("road", "60-100"), ("highway", "Over 100"))
 SHORT_TRIP_S = 15 * 60  # short trips don't fully recharge the battery
 
-# Transmission: no transmission sensors are logged by default, so this is
-# derived (ingest's rpm_per_kph). Context until a rule is chosen for it.
+# Transmission: rpm_per_kph is derived (works on any recording); ATF temperature
+# and lock-up are Mazda readings logged since 2026-12-16. Context until rules
+# are chosen for them.
 TRANSMISSION = [
     bl.Metric("rpm_per_kph", "warm_highway", floor=0,
               why="Engine RPM divided by speed during steady highway driving, i.e. top gear with the "
                   "torque converter locked. It stays almost constant on a healthy transmission; "
                   "slipping makes it rise. New or worn tyres also shift it slightly (speed comes "
                   "from wheel rotation)."),
+    bl.Metric("atf_temp_c", "warm_cruise", floor=0,
+              why="Automatic transmission fluid temperature at steady cruise (trip median). Around "
+                  "85-95 °C is normal once warm. Running hot (well over 105 °C) ages the fluid fast; "
+                  "a slow rise over months can mean a cooling or slipping problem."),
+    bl.Metric("lockup_pct", "warm_cruise", floor=0, stat="mean",
+              why="Share of steady-cruise time the torque converter lock-up clutch was engaged. "
+                  "At a steady 60-110 km/h it should be locked nearly all the time; a falling share "
+                  "can mean a worn lock-up clutch or a solenoid problem."),
 ]
-TITLES["rpm_per_kph@warm_highway"] = "Top-gear RPM per km/h, highway"
+TITLES.update({"rpm_per_kph@warm_highway": "Top-gear RPM per km/h, highway",
+               "atf_temp_c@warm_cruise": "Transmission fluid temp, cruise",
+               "lockup_pct@warm_cruise": "Torque converter locked, cruise"})
 
 CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT}
                       | {m.param for m in TRANSMISSION})
+
+# Misfires: per-trip totals from TRIP items (ingest's misfire_stats). Context.
+MISFIRES = bl.Metric(
+    "misfires", "trip", floor=0,
+    why="Misfires the engine computer counted during each trip (its emission-failure counter), "
+        "with the split by cylinder. An occasional one is normal. Watch for misfires that keep "
+        "landing on the same cylinder trip after trip: that is the classic early sign of a worn "
+        "spark plug or ignition coil. The catalyst-damaging counter is the computer's "
+        "higher-rate classification of misfires, shown alongside, not added on top.")
+TITLES["misfires@trip"] = "Misfires per trip"
 
 SHORT = {
     "ltft_b1_pct@warm_cruise": "Fuel trim · cruise",
@@ -182,9 +203,12 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="",
         return MT + (H - MT - MB) * (hi - v) / (hi - lo)
 
     parts = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(label)}">']
-    for tick in _nice_ticks(lo, hi):
+    ticks = _nice_ticks(lo, hi)
+    step = round(ticks[1] - ticks[0], 6) if len(ticks) > 1 else 1
+    tick_dp = 0 if float(step).is_integer() else 1 if float(step * 10).is_integer() else 2
+    for tick in ticks:
         parts.append(f'<line class="grid" x1="{ML}" x2="{W - MR}" y1="{y(tick):.1f}" y2="{y(tick):.1f}"/>'
-                     f'<text class="tick" x="{ML - 6}" y="{y(tick) + 4:.1f}" text-anchor="end">{_fmt(tick)}</text>')
+                     f'<text class="tick" x="{ML - 6}" y="{y(tick) + 4:.1f}" text-anchor="end">{tick:.{tick_dp}f}</text>')
     parts.append(f'<text class="tick" x="{ML}" y="{H - 6}">{t0:%b %d}</text>'
                  f'<text class="tick" x="{W - MR}" y="{H - 6}" text-anchor="end">{t1:%b %d}</text>')
     if band:
@@ -282,10 +306,14 @@ def describe(metric, points, base, unit, band, trend):
         way = "up" if per_month > 0 else "down"
         if metric.floor and abs(moved) < metric.floor / 2:
             parts.append("holding level")
-        elif metric.floor and abs(moved) < metric.floor:
-            parts.append(f"edging {way} about {per_month:+.1f} {unit} a month (too small to flag)")
         else:
-            parts.append(f"trending {way} about {per_month:+.1f} {unit} a month")
+            dp = DECIMALS.get(metric.param, 1)
+            if round(per_month, dp) == 0:
+                parts.append("holding level")
+            elif metric.floor and abs(moved) < metric.floor:
+                parts.append(f"edging {way} about {per_month:+.{dp}f} {unit} a month (too small to flag)")
+            else:
+                parts.append(f"trending {way} about {per_month:+.{dp}f} {unit} a month")
     return ", ".join(parts) + "."
 
 
@@ -337,15 +365,58 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
             f'{_info_popover(metric, title, rows)}</section>')
 
 
-def _driving_points(trips, key, days, now):
+def _driving_points(trips, key, days, now, field="driving"):
+    """[(datetime, value)] from one number in a TRIP item's dict (driving or misfires)."""
     pts = []
     for t in trips:
-        d = t.get("driving")
+        d = t.get(field)
         if d and d.get(key) is not None:
             when = _parse(t["start"])
             if not days or when >= now - timedelta(days=days):
                 pts.append((when, float(d[key])))
     return sorted(pts)
+
+
+def _misfire_card(trips, days, now, t0, t1):
+    picked = sorted((t for t in trips if t.get("misfires", {}).get("emission") is not None
+                     and (not days or _parse(t["start"]) >= now - timedelta(days=days))),
+                    key=lambda t: t["start"])
+    points = _driving_points(picked, "emission", days, now, field="misfires")
+    title = TITLES[MISFIRES.name]
+    head = (f'<section class="card" id="{_anchor(MISFIRES.name)}"><div class="head">'
+            f'<h2>{escape(title)}</h2><span class="chip info">Context</span></div>')
+    if not picked:
+        return (head + '<p class="empty">No misfire readings yet (needs the misfire sensors '
+                'in Car Scanner\'s active list).</p></section>')
+    m = [t["misfires"] for t in picked]
+    total = sum(int(x["emission"]) for x in m)
+    catalyst = sum(int(x.get("catalyst", 0)) for x in m)
+    cyl = [sum(int(c) for c in col) for col in zip(*(x["emission_cyl"] for x in m if x.get("emission_cyl")))]
+    with_any = sum(int(x["emission"]) > 0 for x in m)
+    if total == 0:
+        says = f"No misfires in {len(picked)} trip{'s' if len(picked) != 1 else ''}."
+    else:
+        says = f"{total} misfire{'s' if total != 1 else ''} over {len(picked)} trips ({with_any} with any)"
+        if cyl and sum(cyl):
+            top = max(range(len(cyl)), key=lambda i: cyl[i])
+            share = cyl[top] / sum(cyl)
+            says += (f", all on cylinder {top + 1}." if share == 1
+                     else f", most on cylinder {top + 1} ({cyl[top]} of {sum(cyl)})." if share >= 0.5
+                     else ", spread across cylinders.")
+        else:
+            says += "."
+    facts = []
+    if cyl:
+        facts.append("By cylinder: " + " · ".join(f"{i + 1}: {c}" for i, c in enumerate(cyl)))
+    facts.append(f"Catalyst-damaging: {catalyst}")
+    rows = "".join(
+        f"<tr><td>{_parse(t['start']):%Y-%m-%d %H:%M}</td><td>{int(x['emission'])}"
+        + (f" (cyl {'/'.join(str(int(c)) for c in x['emission_cyl'])})" if x.get("emission_cyl") else "")
+        + "</td></tr>"
+        for t, x in reversed(list(zip(picked, m))))
+    return (head + f'<p class="says">{escape(says)}</p><p class="facts">{escape(" · ".join(facts))}</p>'
+            f'{svg_chart(points, t0, t1, unit="misfires", label=title)}'
+            f'{_info_popover(MISFIRES, title, rows)}</section>')
 
 
 def _split_bar(totals):
@@ -576,9 +647,9 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
     other = "".join(f' · <a href="{escape(link(r=range_key, v=v))}">{escape(v)}</a>'
                     for v in vehicles if v != vehicle_id)
 
-    def cards(metrics, monitored):
+    def cards(metrics, monitored, extra=""):
         return '<div class="cols">' + "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
-                             units.get(m.param, ""), t0, t1, monitored) for m in metrics) + "</div>"
+                             units.get(m.param, ""), t0, t1, monitored) for m in metrics) + extra + "</div>"
 
     tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
                     for m in bl.MONITORED)
@@ -600,7 +671,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
-        f'<h3>Engine</h3>{cards(engine, True)}'
+        f'<h3>Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1))}'
         f'<h3>Transmission</h3>{cards(TRANSMISSION, False)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
         f'<h3>Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'

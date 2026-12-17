@@ -75,10 +75,14 @@ while it sits idle.
    sentence per chart ("within normal on 15 of 17 trips, holding level"). A strip
    of tiles at the top shows every metric at a glance, and a driving section shows
    distance, time by speed, top speeds and short trips.
-   - My dongle doesn't log transmission data by default, so I derive a signal: engine
-     RPM per km/h on the highway. That's top gear with the torque converter locked, and
-     on my car it sits at 17.2 on 26 of 27 trips. A slipping transmission would push
-     it up.
+   - Transmission: engine RPM per km/h on the highway (derived, so it works on every
+     recording). That's top gear with the torque converter locked, and on my car it sits
+     at 17.2 on 26 of 27 trips. A slipping transmission would push it up. Since
+     2026-12-16 I also log the car's own transmission fluid temperature and lock-up
+     clutch state, shown as fluid temp at cruise and % of cruise time locked.
+   - Misfires: the engine computer's misfire counters become one total per trip, split
+     by cylinder, so "the same cylinder again" is easy to spot (an early sign of a worn
+     plug or coil).
    - It's a Lambda Function URL that builds the page on every request, so it's
      always current and costs nothing while nobody's looking.
    - Every report email ends with the link too, so it's one tap from the inbox.
@@ -105,7 +109,7 @@ while it sits idle.
 - **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
   retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
   off the alarm.
-- **Tests:** 120 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 131 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

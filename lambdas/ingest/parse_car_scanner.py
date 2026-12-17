@@ -52,7 +52,21 @@ ALLOWLIST = {
     "Fuel/Air commanded equivalence ratio": ("lambda_commanded", ("",), "lambda", lambda v: v / STOICH_AFR),
     "Battery Estimated State of Charge": ("battery_soc_pct", ("%",), "%", lambda v: v),
     "Battery Internal Resistance": ("battery_resistance_mohm", ("Ohm",), "mOhm", lambda v: v * 1000),
+    # Transmission (Mazda-specific, SkyActiv profile; first logged 2026-12-16).
+    "ATF temperature": ("atf_temp_c", F, "degC", lambda v: (v - 32) / 1.8),
+    # Torque converter lock-up clutch, 0/1 -> 0/100 so a window's mean is "% of time locked".
+    "Lock Up": ("lockup_pct", ("",), "%", lambda v: v * 100),
+    # Misfire counters: running counts since engine start ("during this trip"),
+    # so trip_summary turns them into per-trip totals instead of window stats.
+    "Emission failure misfires Total during this trip": ("misfire_emission_total", ("",), "count", lambda v: v),
+    "Catalyst damaging misfires Total during this trip": ("misfire_catalyst_total", ("",), "count", lambda v: v),
+    **{f"Emission failure Misfires Cyl.{n}": (f"misfire_emission_cyl{n}", ("",), "count", lambda v: v)
+       for n in range(1, 5)},
+    **{f"Catalyst damaging Misfires Cyl.{n}": (f"misfire_catalyst_cyl{n}", ("",), "count", lambda v: v)
+       for n in range(1, 5)},
 }
+# Not kept: "Gear (AT)" (lock-up and rpm_per_kph already cover what it would
+# show) and the app's own estimates such as "Distance to empty".
 
 
 def parse_car_scanner_csv(path, start_date=None, tz="America/Los_Angeles"):

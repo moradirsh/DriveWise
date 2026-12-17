@@ -406,3 +406,56 @@ def test_info_opens_as_a_popover_not_an_expanding_section():
     assert 'id="pop-m-ltft-b1-pct-warm-cruise" popover>' in body
     assert body.count(" popover>") == body.count('class="more"')  # one panel per button
     assert "<script" not in body  # native popover: still no JavaScript on the view page
+
+
+def _with_misfires(per_trip):
+    """per_trip = [(emission, [c1..c4], catalyst)], one per trip, oldest first."""
+    its = items(n=len(per_trip))
+    for t, (em, cyl, cat) in zip([i for i in its if i["SK"].startswith("TRIP#")], per_trip):
+        t["misfires"] = {"emission": Decimal(em), "emission_cyl": [Decimal(c) for c in cyl],
+                         "catalyst": Decimal(cat), "catalyst_cyl": [Decimal(0)] * 4}
+    return its
+
+
+def test_misfire_card_names_the_cylinder():
+    body = call(table=FakeTable(_with_misfires([(0, [0, 0, 0, 0], 0), (4, [4, 0, 0, 0], 5)]),
+                                page_size=100), r="all")["body"]
+    assert "Misfires per trip" in body
+    assert "4 misfires over 2 trips (1 with any), all on cylinder 1." in body
+    assert "By cylinder: 1: 4 · 2: 0 · 3: 0 · 4: 0 · Catalyst-damaging: 5" in body
+
+
+def test_misfire_card_mixed_cylinders_and_none():
+    body = call(table=FakeTable(_with_misfires([(3, [0, 0, 0, 3], 3), (4, [4, 0, 0, 0], 5)]),
+                                page_size=100), r="all")["body"]
+    assert "7 misfires over 2 trips (2 with any), most on cylinder 1 (4 of 7)." in body
+    body = call(table=FakeTable(_with_misfires([(0, [0, 0, 0, 0], 0)] * 3), page_size=100), r="all")["body"]
+    assert "No misfires in 3 trips." in body
+    assert "No misfire readings yet" in call()["body"]  # trips logged without the misfire sensors
+
+
+def test_lockup_card_uses_the_mean_not_the_median():
+    its = items()
+    for t in [i for i in its if i["SK"].startswith("TRIP#")]:
+        its.append({"PK": t["PK"], "SK": f"SUM#{t['trip_id']}#lockup_pct", "trip_id": t["trip_id"],
+                    "parameter": "lockup_pct", "unit": "%", "start": t["start"], "summary_version": 2,
+                    "windows": {"warm_cruise": {"count": Decimal(200), "median": Decimal(100),
+                                                "mean": Decimal("97.5")}},
+                    "GSI1PK": f"{t['PK']}#PARAM#lockup_pct", "GSI1SK": t["start"]})
+    body = call(table=FakeTable(its, page_size=100))["body"]
+    assert "Torque converter locked, cruise" in body and "Latest 97.5 %" in body
+    assert "Transmission fluid temp, cruise" in body  # card shown even before data arrives
+
+
+def test_tick_labels_keep_the_decimals_their_step_needs():
+    t = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    svg = st.svg_chart([(t, 100.0), (t + timedelta(days=1), 100.0)], t, t + timedelta(days=2))
+    labels = [s.split("<")[0] for s in svg.split('text-anchor="end">')[1:]]
+    assert len(set(labels)) == len(labels), labels  # e.g. 99.5 / 100.0 / 100.5, not 100 / 100
+
+
+def test_trend_text_uses_the_metric_decimals():
+    m = st.TRANSMISSION[0]  # rpm_per_kph, 2 decimals
+    pts = [(datetime(2026, 10, 1, tzinfo=timezone.utc) + timedelta(days=3 * i), 17.2 - 0.004 * i) for i in range(20)]
+    text = st.describe(m, pts, None, "rpm per km/h", None, st.trend_line(pts))
+    assert "-0.0 " not in text and "-0.04 rpm per km/h a month" in text

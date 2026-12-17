@@ -12,6 +12,8 @@ thresholds). Ingest re-summarizes trips stored with an older version.
 driving_stats() is separate: one set of trip-level numbers about how the car
 was driven (distance, speeds, time split, hard braking), stored on the TRIP
 item. Shown on the stats page, never judged by the baseline rules.
+misfire_stats() likewise turns the ECU's running misfire counters into one
+total per trip (overall and per cylinder), also stored on the TRIP item.
 Context (coolant, speed, rpm) is matched "as-of": the latest context sample at
 or before the reading, ignored if older than CONTEXT_MAX_AGE_S.
 """
@@ -25,7 +27,13 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats on TRIP, + rpm_per_kph
+SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP, + rpm_per_kph
+
+# Running counters (misfires since engine start): window stats of a running
+# count mean nothing, so summarize_trip skips them and misfire_stats() turns
+# them into one total per trip.
+COUNTER_PREFIX = "misfire_"
+CYLINDERS = 4
 
 # Derived parameter rpm_per_kph = engine rpm / vehicle speed. Fixed for each gear
 # when the torque converter is locked, so in warm_highway (steady top gear) it is
@@ -68,7 +76,7 @@ def _stats(values):
 def summarize_trip(readings):
     by_param, units = {}, {}
     for r in readings:
-        if r["value"] is None:
+        if r["value"] is None or r["parameter"].startswith(COUNTER_PREFIX):
             continue
         by_param.setdefault(r["parameter"], []).append((r["timestamp_ms"], r["value"]))
         units[r["parameter"]] = r["unit"]
@@ -112,6 +120,47 @@ def summarize_trip(readings):
         out[param] = {"unit": units[param],
                       "windows": {k: _stats(v) for k, v in windows.items() if v}}
     return out
+
+
+def _counter_total(values):
+    """Total of a running counter, oldest reading first. A drop means the ECU
+    restarted the count (engine restarted mid-recording), so counting resumes from 0."""
+    total, prev = 0, 0
+    for v in values:
+        total += v - prev if v >= prev else v
+        prev = v
+    return total
+
+
+def misfire_stats(readings):
+    """Per-trip misfire totals from the ECU's running counters, or None if the
+    recording has no misfire readings.
+
+    {"emission": n, "catalyst": n, "emission_cyl": [c1..c4], "catalyst_cyl": [c1..c4]}
+    Emission-failure and catalyst-damaging are two ECU classifications (the
+    catalyst one is a higher misfire rate), not separate events to add up.
+    """
+    series = {}
+    for r in sorted(readings, key=lambda r: r["timestamp_ms"]):
+        if r["parameter"].startswith(COUNTER_PREFIX) and r["value"] is not None and r["value"] >= 0:
+            series.setdefault(r["parameter"], []).append(int(r["value"]))
+    if not series:
+        return None
+
+    def total(name):
+        return _counter_total(series[name]) if name in series else None
+
+    out = {}
+    for kind in ("emission", "catalyst"):
+        cyl = [total(f"misfire_{kind}_cyl{n}") for n in range(1, CYLINDERS + 1)]
+        t = total(f"misfire_{kind}_total")
+        if t is None and any(c is not None for c in cyl):
+            t = sum(c or 0 for c in cyl)
+        if t is not None:
+            out[kind] = t
+        if any(c is not None for c in cyl):
+            out[f"{kind}_cyl"] = [c or 0 for c in cyl]
+    return out or None
 
 
 def _band(kph):

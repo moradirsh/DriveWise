@@ -79,7 +79,9 @@ def test_midnight_rollover_advances_the_day(tmp_path):
 def test_real_sample_has_all_allowlisted_sensors():
     res = parse_car_scanner_csv(SAMPLE)
     canonical = {r["parameter"] for r in res["readings"]}
-    assert canonical == {entry[0] for entry in ALLOWLIST.values()}
+    # transmission and misfire sensors were added to the logged set on 2026-12-16, after this sample
+    later = {e[0] for e in ALLOWLIST.values() if e[0] in ("atf_temp_c", "lockup_pct") or e[0].startswith("misfire_")}
+    assert canonical == {entry[0] for entry in ALLOWLIST.values()} - later
     coolant = [r["value"] for r in res["readings"] if r["parameter"] == "coolant_temp_c"]
     assert 80 < min(coolant) and max(coolant) < 95
     assert "Fuel used price" in res["dropped"]
@@ -98,3 +100,20 @@ def test_filename_with_space_instead_of_underscore(tmp_path):
     ts = parse_car_scanner_csv(p)["readings"][0]["timestamp_ms"]
     when = datetime.fromtimestamp(ts / 1000, tz=ZoneInfo("America/Los_Angeles"))
     assert (when.year, when.month, when.day) == (2026, 11, 7)
+
+
+def test_transmission_and_misfire_readings(tmp_path):
+    p = write_csv(tmp_path, [
+        "53649.0;ATF temperature;194;\u2109;\n",
+        "53649.0;Lock Up;1;;\n",
+        "53650.0;Lock Up;0;;\n",
+        "53649.0;Emission failure misfires Total during this trip;4;;\n",
+        "53649.0;Catalyst damaging Misfires Cyl.1;5;;\n",
+        "53649.0;Gear (AT);6;;\n",
+    ])
+    out = parse_car_scanner_csv(p)
+    got = [(r["parameter"], r["value"]) for r in out["readings"]]
+    assert got[0] == ("atf_temp_c", pytest.approx(90.0))
+    assert got[1:3] == [("lockup_pct", 100), ("lockup_pct", 0)]  # 0/1 flag -> % so a window mean = share locked
+    assert ("misfire_emission_total", 4) in got and ("misfire_catalyst_cyl1", 5) in got
+    assert out["dropped"] == {"Gear (AT)": 1}

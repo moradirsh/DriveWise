@@ -59,6 +59,21 @@ def test_ingest_writes_summaries_and_trip(tmp_path):
     d = trip["driving"]  # trip-level driving stats (SUMMARY_VERSION 3), stored as Decimals
     assert d["distance_km"] > 0 and d["top_speed_kph"] > 0 and set(d["time_s"]) == {
         "stopped", "city", "road", "highway"}
+    assert "misfires" not in trip  # this sample was logged without the misfire sensors
+
+
+def test_trip_gets_misfire_totals_when_logged(tmp_path):
+    src = tmp_path / "src.csv"
+    src.write_text(SAMPLE.read_text(encoding="utf-8")
+                   + "53650.0;Emission failure misfires Total during this trip;0;;\n"
+                   + "53700.0;Emission failure misfires Total during this trip;2;;\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    t = FakeTable()
+    h.ingest_object("b", KEY, s3=FakeS3(src), table=t, tmp_dir=str(work))
+    [trip] = [it for (_, sk), it in t.items.items() if sk.startswith("TRIP#")]
+    assert trip["misfires"] == {"emission": 2}
+    assert not any("misfire" in sk for _, sk in t.items)  # no per-window summary for counters
 
 
 def test_duplicate_upload_is_noop(tmp_path):

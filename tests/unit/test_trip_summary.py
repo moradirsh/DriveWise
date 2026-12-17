@@ -125,3 +125,31 @@ def test_rpm_per_kph_skips_slow_and_stale_speed():
     rs = [r(0, "speed_kph", 10), r(0, "rpm", 900),      # too slow for a stable ratio
           r(10, "speed_kph", 100), r(15, "rpm", 1700)]  # speed reading 5 s old
     assert "rpm_per_kph" not in summarize_trip(rs)
+
+
+# --- misfire counters ---
+from lambdas.ingest.trip_summary import misfire_stats
+
+
+def _counter(param, *values):
+    return [r(i * 2, param, v, "count") for i, v in enumerate(values)]
+
+
+def test_misfire_totals_come_from_the_running_counter():
+    rs = (_counter("misfire_emission_total", 0, 0, 1, 1, 2, 4) + _counter("misfire_emission_cyl1", 0, 0, 1, 1, 2, 4)
+          + _counter("misfire_emission_cyl3", 0, 0, 0, 0, 0, 0) + _counter("misfire_catalyst_total", 0, 1, 1, 5, 5, 5))
+    got = misfire_stats(rs)
+    assert got["emission"] == 4 and got["catalyst"] == 5
+    assert got["emission_cyl"] == [4, 0, 0, 0]  # cylinders not logged count as 0
+    assert "catalyst_cyl" not in got
+
+
+def test_counter_reset_mid_recording_keeps_counting():
+    # engine restarted inside one recording: the ECU count restarts from 0
+    assert misfire_stats(_counter("misfire_emission_total", 0, 2, 3, 0, 1))["emission"] == 4
+
+
+def test_no_misfire_sensors_means_none_and_counters_stay_out_of_summaries():
+    assert misfire_stats([r(0, "rpm", 800)]) is None
+    rs = _counter("misfire_emission_total", 0, 1) + [r(0, "coolant_temp_c", 90)]
+    assert "misfire_emission_total" not in summarize_trip(rs)

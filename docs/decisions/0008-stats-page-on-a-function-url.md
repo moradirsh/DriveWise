@@ -42,7 +42,20 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    highway driving (`rpm_per_kph`, warm_highway). That's top gear with the
    torque converter locked. On my car it's 17.17-17.26 on 26 of 27 trips;
    slipping would push it up. New or worn tires shift it by 1-3%. It's
-   context for now, and a candidate rule. At the top
+   context for now, and a candidate rule.
+   On 2026-12-16 I swapped five Car Scanner sensors (STFT, catalyst temp,
+   battery fluid temp, two wide-range O2 readings) for Mazda transmission and
+   misfire readings. The section now also shows ATF temperature at cruise
+   (trip median) and lock-up: the 0/1 clutch flag is stored as 0/100 % and the
+   chart uses the window *mean*, i.e. the share of cruise time locked (a
+   median of a 0/100 flag says nothing). `Metric.stat` picks which stat a
+   chart uses; the baseline rules still use medians.
+   **Misfires** sit in the Engine section. The ECU's counters run from engine
+   start, so window stats would be meaningless; `misfire_stats()` turns them
+   into one total per trip (overall and per cylinder, a drop in the counter is
+   treated as an engine restart) and stores it on the TRIP item. Context only:
+   a rule (e.g. "misfires on the same cylinder on most recent trips") is a
+   candidate once there's enough history. At the top
    there's a strip of tiles, one per monitored metric (status, latest value,
    a sparkline), and each tile jumps to its chart.
    Each chart has a plain-English sentence ("Within normal on 15 of 17 trips,
