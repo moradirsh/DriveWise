@@ -276,3 +276,28 @@ def test_repeat_cylinder_is_keep_an_eye_and_explained_to_the_model():
     assert rpt.severity(r) == "keep_an_eye"
     flag = rpt.prompt_payload("car", r)["metrics"][0]["flags"][0]
     assert flag["cylinder"] == 1 and "same cylinder" in flag["meaning"]
+
+
+def test_prompt_is_written_for_a_mechanically_literate_owner():
+    from lambdas.report import report as rpt
+    p = rpt.SYSTEM_PROMPT
+    assert "not a mechanic" not in p and "mechanically literate" in p
+    assert "Do not invent specifics" in p  # technical tone must not invite made-up bulletins/part numbers
+    assert "headline is one plain sentence" in p
+
+
+def test_fallback_findings_read_as_sentences():
+    from lambdas.report import report as rpt
+    results = [
+        {"metric": "ltft_b1_pct@warm_cruise", "flags": [
+            {"type": "shift", "value": 8.6, "baseline": 1.56, "delta": 7.04, "threshold": 3.0}]},
+        {"metric": "atf_temp_c@warm_cruise", "flags": [{"type": "out_of_range", "value": 107.0, "limits": [None, 105]}]},
+        {"metric": "misfires@trip", "flags": [
+            {"type": "repeat_cylinder", "cylinder": 1, "value": 4, "trips_checked": 5, "misfires": 9}]},
+        {"metric": "x@all", "flags": [{"type": "shift"}]},  # numbers missing: generic text, no crash
+    ]
+    text = [f["explanation"] for f in rpt.fallback_report(results, "test")["findings"]]
+    assert text[0] == "Median of the last 3 trips 8.6 vs normal 1.56 (+7.04, threshold ±3)."
+    assert text[1] == "Latest trip 107, outside the limit (≤ 105)."
+    assert text[2] == "Cylinder 1 misfired on 4 of the last 5 trips (9 misfires)."
+    assert text[3].startswith("shift: 2 or more of the last 3 trips")

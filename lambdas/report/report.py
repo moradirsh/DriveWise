@@ -22,7 +22,7 @@ REPORT_SCHEMA = {
     "type": "object",
     "properties": {
         "headline": {"type": "string",
-                     "description": "One sentence a non-mechanic understands."},
+                     "description": "One plain sentence summing up all findings, readable at a glance."},
         "findings": {
             "type": "array",
             "items": {
@@ -30,9 +30,12 @@ REPORT_SCHEMA = {
                 "properties": {
                     "metric": {"type": "string",
                                "description": "Exactly one of the flagged metric names given."},
-                    "explanation": {"type": "string"},
-                    "likely_causes": {"type": "array", "items": {"type": "string"}},
-                    "next_check": {"type": "string"},
+                    "explanation": {"type": "string",
+                                    "description": "What was measured vs this car's normal, with numbers."},
+                    "likely_causes": {"type": "array", "items": {"type": "string"},
+                                      "description": "Most likely first."},
+                    "next_check": {"type": "string",
+                                   "description": "The diagnostic sequence: check, how, what each result means."},
                 },
                 "required": ["metric", "explanation", "likely_causes", "next_check"],
                 "additionalProperties": False,
@@ -45,28 +48,33 @@ REPORT_SCHEMA = {
     "additionalProperties": False,
 }
 
-SYSTEM_PROMPT = """You write short vehicle health reports for the owner of an OBD-II gasoline car, \
-who is not a mechanic.
+SYSTEM_PROMPT = """You write short vehicle health reports for the owner of an OBD-II gasoline car. \
+The owner is mechanically literate and does basic work on the car: write for that reader.
 
 Deterministic rules have already analysed the car's trip data and decided what is flagged. Your job \
-is only to explain those results in plain English:
+is only to explain those results:
 - Write one finding for each flagged metric you are given, using its exact metric name, and no others. \
 Do not raise new problems, and do not second-guess whether a flag is real.
-- Say what was measured, how it compares with this car's own normal, and what that usually means. \
-Use the numbers and units given.
-- List likely causes from most to least common, and suggest the cheapest sensible next check first \
-(for example "inspect the intake hoses for cracks" before "replace the O2 sensor").
+- The headline is one plain sentence that sums up all findings, readable at a glance. If nothing is \
+flagged, say the car looks normal against its own history.
+- Findings are technical. Use the correct terms (LTFT, MAF, upstream/downstream O2, coil-on-plug, \
+TCC lock-up) without defining them. Say what was measured, how it compares with this car's own normal, \
+and what that pattern usually points to. Use the numbers and units given.
+- List likely causes from most to least common. In next_check, give the diagnostic sequence: what to \
+check, how, and what each result tells you, cheapest and simplest first (for example a smoke test or \
+hose inspection before replacing an O2 sensor). Say when a step is DIY and when it needs a shop or scan tool.
 - Be calibrated: these are early warnings from trend data, not a diagnosis. Never say a part has \
 failed. If a flag is out_of_range, say plainly that it is worth having checked.
-- The headline is one sentence that sums up all findings. If nothing is flagged, say the car looks \
-normal against its own history.
+- Do not invent specifics: no service bulletin numbers, part numbers, recall claims or "known issues" \
+for this make unless they are well established. If unsure, stay generic.
+- Be concise: no filler, no reassurance padding, no explaining what OBD-II is.
 - In data_notes, mention metrics that do not have enough trips yet, briefly; otherwise leave it empty."""
 
 FLAG_MEANINGS = {
-    "out_of_range": "the latest trip is outside a fixed healthy range",
-    "unusual_trip": "the latest trip differs from this car's normal (could be a one-off)",
-    "shift": "at least 2 of the last 3 trips moved away from this car's normal",
-    "trend": "a slow, steady drift over the last weeks",
+    "out_of_range": "latest trip is outside the fixed limit",
+    "unusual_trip": "latest trip is outside this car's normal band (may be a one-off)",
+    "shift": "2 or more of the last 3 trips moved outside this car's normal band",
+    "trend": "slow, steady drift over the last weeks",
     "repeat_cylinder": "the same cylinder misfired on several of the last few trips "
                        "(value = trips with misfires on that cylinder, out of trips_checked)",
 }
@@ -144,14 +152,44 @@ def validate(report, results):
             "findings": findings, "data_notes": report.get("data_notes", "")}
 
 
+def _tidy(x):
+    """Rounded number for text: 105.0 -> 105, 7.0412 -> 7.04."""
+    x = _num(x)
+    return int(x) if isinstance(x, float) and x.is_integer() else x
+
+
+def _signed(x):
+    x = _tidy(x)
+    return f"{x:+}" if isinstance(x, (int, float)) else str(x)
+
+
+def _flag_sentence(f):
+    """One readable sentence per flag, for the no-model fallback. Never raises on
+    missing numbers: falls back to the flag's generic meaning."""
+    v, base = _tidy(f.get("value")), _tidy(f.get("baseline"))
+    try:
+        if f["type"] == "out_of_range":
+            lo, hi = (list(f.get("limits") or []) + [None, None])[:2]
+            lim = (f"{_tidy(lo)} to {_tidy(hi)}" if lo is not None and hi is not None
+                   else f"≥ {_tidy(lo)}" if lo is not None else f"≤ {_tidy(hi)}")
+            return f"Latest trip {v}, outside the limit ({lim})."
+        if f["type"] in ("unusual_trip", "shift"):
+            what = "Latest trip" if f["type"] == "unusual_trip" else "Median of the last 3 trips"
+            return (f"{what} {v} vs normal {base} ({_signed(f['delta'])}, "
+                    f"threshold ±{_tidy(f['threshold'])}).")
+        if f["type"] == "trend":
+            return f"Drifting {_signed(f['change_per_30d'])} per 30 days."
+        if f["type"] == "repeat_cylinder":
+            return (f"Cylinder {f['cylinder']} misfired on {v} of the last {f['trips_checked']} trips "
+                    f"({f['misfires']} misfires).")
+    except (KeyError, TypeError, ValueError):
+        pass
+    return f"{f['type'].replace('_', ' ')}: {FLAG_MEANINGS.get(f['type'], '')}."
+
+
 def _rule_finding(r):
-    parts = []
-    for f in r["flags"]:
-        parts.append(f"{f['type']}: {FLAG_MEANINGS.get(f['type'], '')}"
-                     + (f" (value {_num(f.get('value'))}, normal {_num(f.get('baseline'))})"
-                        if f.get("baseline") is not None else f" (value {_num(f.get('value'))})"))
-    return {"metric": r["metric"], "explanation": "; ".join(parts),
-            "likely_causes": [], "next_check": "See the metric's description in ADR 0005."}
+    return {"metric": r["metric"], "explanation": " ".join(_flag_sentence(f) for f in r["flags"]),
+            "likely_causes": [], "next_check": "See what the metric means on the stats page (What is this?)."}
 
 
 def _fallback_headline(results):

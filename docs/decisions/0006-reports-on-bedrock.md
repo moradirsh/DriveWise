@@ -131,3 +131,14 @@ supports two providers, chosen at deploy time:
   schema, validation and fallback behaviour are identical for both providers.
 - **Verified.** `run_report.sh mazda6 --claude` returned
   `written_by: "claude-opus-5-5"`, and the digest email arrived.
+
+## Update (2026-12-20): written for an informed owner
+The prompt used to describe the owner as "not a mechanic", so findings
+explained basics I already know. It now has two layers: a plain one-sentence
+headline for a glance, and technical findings (LTFT, MAF, coil-on-plug, TCC
+lock-up, no definitions) with a diagnostic sequence in `next_check`: what to
+check, how, and what each result means, cheapest first, marked DIY or shop.
+A more technical tone makes confident-sounding inventions more tempting, so
+the prompt explicitly forbids made-up service bulletins, part numbers and
+"known issues". The no-model fallback now writes readable sentences ("Cylinder
+1 misfired on 4 of the last 5 trips (9 misfires).") instead of rule names.

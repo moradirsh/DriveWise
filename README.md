@@ -125,7 +125,7 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 154 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 156 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 
