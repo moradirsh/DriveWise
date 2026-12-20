@@ -75,14 +75,25 @@ while it sits idle.
    sentence per chart ("within normal on 15 of 17 trips, holding level"). A strip
    of tiles at the top shows every metric at a glance, and a driving section shows
    distance, time by speed, top speeds and short trips.
-   - Transmission: engine RPM per km/h on the highway (derived, so it works on every
-     recording). That's top gear with the torque converter locked, and on my car it sits
-     at 17.2 on 26 of 27 trips. A slipping transmission would push it up. Since
-     2026-12-16 I also log the car's own transmission fluid temperature and lock-up
-     clutch state, shown as fluid temp at cruise and % of cruise time locked.
+   - Transmission (judged since rules version 2): engine RPM per km/h on the highway
+     (derived, so it works on every recording). That's top gear with the torque
+     converter locked; on my car it sits at 17.17-17.26 on all 34 trips, so a rise of
+     0.3 is flagged as slipping. Since 2026-12-16 I also log the car's own transmission
+     fluid temperature and lock-up clutch state, judged against fixed limits (≤ 105 °C,
+     locked ≥ 90% of steady cruise).
    - Misfires: the engine computer's misfire counters become one total per trip, split
-     by cylinder, so "the same cylinder again" is easy to spot (an early sign of a worn
-     plug or coil).
+     by cylinder. A rule flags the same cylinder misfiring on 3 of the last 5 trips (an
+     early sign of a worn plug or coil). The first time I ran it on my own drives, it
+     flagged cylinder 1.
+   - Service log: from the upload link I can add a dated note ("new spark plugs",
+     "oil change"). Each note is a numbered dashed line on every chart, so a jump in a
+     chart comes with its explanation. Notes are small JSON files under `notes/`, the
+     only place the page's role can write.
+   - Recording quality: each trip records how well it was logged (read interval,
+     pauses, missing sensors). Measuring my 35 drives showed the long gaps were
+     engine-off stops with good data on both sides, so nothing is thrown out; the page
+     just lists recordings worth a look, and warns if a profile change drops a judged
+     sensor.
    - It's a Lambda Function URL that builds the page on every request, so it's
      always current and costs nothing while nobody's looking.
    - Every report email ends with the link too, so it's one tap from the inbox.
@@ -109,7 +120,12 @@ while it sits idle.
 - **I tested the failure path in AWS for real.** I uploaded a broken CSV. It was
   retried 3 times, landed in the dead-letter queue about 18 minutes later, and set
   off the alarm.
-- **Tests:** 131 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Fire drill for the alert path** ([`infra/fire_drill.sh`](infra/fire_drill.sh)).
+  A fake car gets 8 drives with fuel trim drifting from 2% to 9%. The script checks
+  every link: ingest, the rules flag exactly that metric, the baseline's event
+  triggers the report on its own, the email goes out, and the stats page shows the
+  red dots. Then it deletes the fake car. The same drives run offline as a unit test.
+- **Tests:** 154 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

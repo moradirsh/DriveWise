@@ -73,6 +73,7 @@ PROFILE_PREFIX = "us."
 
 LAMBDA_PYTHON = "3.13"
 RAW_PREFIX = "raw/"
+NOTES_PREFIX = "notes/"  # service log notes from the stats page
 MAX_RECEIVES = 3  # deliveries before a message goes to the DLQ
 
 
@@ -398,17 +399,27 @@ class InfraStack(Stack):
                          "STATS_KEY_PARAM": STATS_KEY_PARAM, "UPLOAD_KEY_PARAM": UPLOAD_KEY_PARAM},
             log_group=stats_logs,
         )
-        # Read-only: Query trips/summaries/BASE# (table + GSI1), list vehicle
-        # folders and reports, read report JSON. It cannot read the raw CSVs.
+        # Read-only on data: Query trips/summaries/BASE# (table + GSI1), list
+        # vehicle folders, reports and notes, read report and note JSON. It
+        # cannot read the raw CSVs.
         table.grant(stats_fn, "dynamodb:Query")
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:ListBucket"],
             resources=[raw_bucket.bucket_arn],
-            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{REPORT_PREFIX}*"]}},
+            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{REPORT_PREFIX}*",
+                                                     f"{NOTES_PREFIX}*"]}},
         ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:GetObject"],
-            resources=[raw_bucket.arn_for_objects(f"{REPORT_PREFIX}*")],
+            resources=[raw_bucket.arn_for_objects(f"{REPORT_PREFIX}*"),
+                       raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*")],
+        ))
+        # Service log: the only thing the page writes itself. Small JSON notes
+        # under notes/, nowhere else (S3 events only fire for raw/*.csv, so a
+        # note never triggers ingest).
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:PutObject", "s3:DeleteObject"],
+            resources=[raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*")],
         ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"],

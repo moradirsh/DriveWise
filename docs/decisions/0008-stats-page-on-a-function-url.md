@@ -55,7 +55,22 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    into one total per trip (overall and per cylinder, a drop in the counter is
    treated as an engine restart) and stores it on the TRIP item. Context only:
    a rule (e.g. "misfires on the same cylinder on most recent trips") is a
-   candidate once there's enough history. At the top
+   candidate once there's enough history.
+   **Recording quality** (SUMMARY_VERSION 4): each TRIP gets read interval,
+   longest gap, coverage, pauses (gaps of a minute or more) and which judged
+   sensors are missing. I first planned to drop gappy trips from the
+   baselines, but across 35 real drives the long gaps (up to 28 min) were
+   engine-off stops with good data on both sides, and distance/time already
+   skip gaps. So it's informational: a card lists recordings worth a look.
+   The real risk it covers is a Car Scanner profile change silently dropping
+   judged sensors.
+   **Service log**: dated notes added from the upload-key page with a plain
+   HTML form (POST, then 303 back; CSP `form-action 'self'`). Stored as one
+   JSON per note under `notes/vehicle_id=<id>/`; the role's only write access
+   in S3 besides upload signing is Put/Delete on `notes/*`, and S3 events only
+   fire for `raw/*.csv`, so a note can't trigger ingest. Notes are drawn as
+   numbered dashed lines on every chart. The view key can read them but not
+   change them. At the top
    there's a strip of tiles, one per monitored metric (status, latest value,
    a sparkline), and each tile jumps to its chart.
    Each chart has a plain-English sentence ("Within normal on 15 of 17 trips,

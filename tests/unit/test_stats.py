@@ -314,7 +314,7 @@ def test_upload_page_csp_allows_only_that_script_and_bucket(upload_env):
     digest = base64.b64encode(hashlib.sha256(st.UPLOAD_JS.encode()).digest()).decode()
     assert f"script-src 'sha256-{digest}'" in csp
     assert "connect-src https://bucket.s3.us-west-2.amazonaws.com;" in csp
-    assert "form-action https://bucket.s3.us-west-2.amazonaws.com;" in csp
+    assert "form-action 'self' https://bucket.s3.us-west-2.amazonaws.com;" in csp  # self: service log form
     assert "default-src 'none'" in csp and "unsafe-eval" not in csp
 
 
@@ -455,7 +455,132 @@ def test_tick_labels_keep_the_decimals_their_step_needs():
 
 
 def test_trend_text_uses_the_metric_decimals():
-    m = st.TRANSMISSION[0]  # rpm_per_kph, 2 decimals
+    import dataclasses
+    m = dataclasses.replace(st.TRANSMISSION[0], floor=0)  # rpm_per_kph (2 decimals), no floor
     pts = [(datetime(2026, 10, 1, tzinfo=timezone.utc) + timedelta(days=3 * i), 17.2 - 0.004 * i) for i in range(20)]
     text = st.describe(m, pts, None, "rpm per km/h", None, st.trend_line(pts))
     assert "-0.0 " not in text and "-0.04 rpm per km/h a month" in text
+
+
+def test_quality_card_lists_recordings_worth_a_look():
+    its = items(n=3)
+    trips = [i for i in its if i["SK"].startswith("TRIP#")]
+    good = {"missing": [], "speed_interval_s": Decimal("1.8"), "longest_gap_s": Decimal("4"),
+            "pauses": 0, "slow": False}
+    trips[0]["quality"] = dict(good)
+    trips[1]["quality"] = {**good, "pauses": 1, "longest_gap_s": Decimal("1680")}
+    trips[2]["quality"] = {**good, "missing": ["battery_soc_pct"], "slow": True, "speed_interval_s": Decimal("5.2")}
+    body = call(table=FakeTable(its, page_size=100), r="all")["body"]
+    assert "1 of 3 recordings look complete." in body
+    assert "lost battery charge; slow logging (5.2 s between readings)" in body
+    assert "paused 28.0 min" in body
+    assert body.index("lost battery charge") < body.index("paused 28.0 min")  # newest first
+
+
+def test_quality_card_only_flags_sensors_the_previous_trip_had():
+    its = items(n=3)
+    trips = [i for i in its if i["SK"].startswith("TRIP#")]
+    base = {"speed_interval_s": Decimal("1.8"), "pauses": 0, "slow": False}
+    trips[0]["quality"] = {**base, "missing": ["atf_temp_c"]}  # before the sensor was ever logged
+    trips[1]["quality"] = {**base, "missing": []}
+    trips[2]["quality"] = {**base, "missing": []}
+    assert "All 3 recordings look complete." in call(table=FakeTable(its, page_size=100), r="all")["body"]
+
+
+def test_quality_card_all_clean_and_before_reprocess():
+    its = items(n=2)
+    for t in [i for i in its if i["SK"].startswith("TRIP#")]:
+        t["quality"] = {"missing": [], "speed_interval_s": Decimal("1.8"), "pauses": 0, "slow": False}
+    assert "All 2 recordings look complete." in call(table=FakeTable(its, page_size=100), r="all")["body"]
+    assert "No quality data yet" in call()["body"]
+
+
+# --- service log ---
+
+class NotesS3(UploadS3):
+    """UploadS3 that also stores objects (notes) in memory."""
+    def __init__(self):
+        super().__init__()
+        self.objects = {}
+
+    def list_objects_v2(self, Bucket, Prefix, Delimiter=None, ContinuationToken=None):
+        if Prefix.startswith("notes/"):
+            return {"Contents": [{"Key": k} for k in sorted(self.objects) if k.startswith(Prefix)]}
+        return super().list_objects_v2(Bucket, Prefix, Delimiter, ContinuationToken)
+
+    def get_object(self, Bucket, Key):
+        if Key in self.objects:
+            return {"Body": io.BytesIO(self.objects[Key])}
+        return super().get_object(Bucket, Key)
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        self.objects[Key] = Body.encode()
+
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
+
+
+def post(s3, body, u=UKEY, b64=False):
+    import base64 as b
+    event = {"requestContext": {"http": {"method": "POST"}},
+             "queryStringParameters": {"u": u, "v": "mazda6"} if u else {"k": KEY, "v": "mazda6"},
+             "body": b.b64encode(body.encode()).decode() if b64 else body, "isBase64Encoded": b64}
+    return h.handler(event, table=FakeTable(items(), page_size=100), s3=s3, ssm=KeysSSM(BOTH), now=NOW)
+
+
+def test_add_a_note_and_see_it_on_both_links(upload_env):
+    s3 = NotesS3()
+    r = post(s3, "action=add&date=2026-12-01&note=New+spark+plugs+%3Cb%3E", b64=True)
+    assert r["statusCode"] == 303 and r["headers"]["Location"].endswith("n=added#service")
+    [key] = s3.objects
+    assert key.startswith("notes/vehicle_id=mazda6/2026-12-01_") and key.endswith(".json")
+    page = ucall(u=UKEY, s3=s3)["body"]
+    assert "Dec 01 2026: New spark plugs &lt;b&gt;" in page  # escaped
+    assert 'class="mark"' in page and "<title>Dec 01: New spark plugs &lt;b&gt;</title>" in page
+    assert 'name="action" value="delete"' in page and 'name="action" value="add"' in page
+    view = ucall(k=KEY, s3=s3)["body"]
+    assert "New spark plugs" in view and 'name="action"' not in view  # view link: read-only
+
+
+def test_delete_a_note(upload_env):
+    s3 = NotesS3()
+    post(s3, "action=add&date=2026-12-01&note=Oil+change")
+    note_id = next(iter(s3.objects)).rsplit("/", 1)[1].removesuffix(".json")
+    r = post(s3, f"action=delete&id={note_id}")
+    assert r["headers"]["Location"].endswith("n=deleted#service") and not s3.objects
+
+
+@pytest.mark.parametrize("body", [
+    "action=add&date=2026-12-09&note=future",          # NOW is Dec 7: more than a day ahead
+    "action=add&date=nope&note=x", "action=add&date=2026-12-01&note=+++",
+    "action=add&date=2026-12-01&note=" + "x" * 121,
+    "action=delete&id=../../raw/vehicle_id=mazda6/x",   # can't reach outside notes/
+    "action=wipe", "x" * 3000])
+def test_bad_notes_are_refused(upload_env, body):
+    s3 = NotesS3()
+    r = post(s3, body)
+    assert r["headers"]["Location"].endswith("n=bad#service") and not s3.objects
+
+
+def test_only_the_upload_key_can_post(upload_env):
+    s3 = NotesS3()
+    assert post(s3, "action=add&date=2026-12-01&note=x", u=None)["statusCode"] == 404  # view key
+    assert post(s3, "action=add&date=2026-12-01&note=x", u="wrong" * 10)["statusCode"] == 404
+    assert not s3.objects
+
+
+def test_note_numbers_follow_date_order():
+    notes = [{"id": "2026-12-05_bbbbbbbb", "date": "2026-12-05", "text": "B"},
+             {"id": "2026-11-20_aaaaaaaa", "date": "2026-11-20", "text": "A"}]
+    assert [(n, t) for _, n, t in st.note_marks(notes)] == [(1, "A"), (2, "B")]
+    assert st.clean_note("2026-12-01", "  New\tplugs\x00  ", NOW.date()) == (datetime(2026, 12, 1).date(), "New plugs")
+
+
+def test_flagged_misfires_say_which_cylinder():
+    its = _with_misfires([(4, [4, 0, 0, 0], 5), (1, [1, 0, 0, 0], 1), (2, [2, 0, 0, 0], 2)])
+    its.append({"PK": "VEH#mazda6", "SK": "BASE#misfires#trip", "param": "misfires", "window": "trip",
+                "status": "flagged", "flags": [{"type": "repeat_cylinder", "cylinder": Decimal(1),
+                                                "value": Decimal(3), "trips_checked": Decimal(3)}]})
+    body = call(table=FakeTable(its, page_size=100), r="all")["body"]
+    assert "⚠ Flagged: repeat cylinder" in body
+    assert "Cylinder 1 misfired on 3 of the last 3 trips. 7 misfires over 3 trips" in body

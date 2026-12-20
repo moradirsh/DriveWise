@@ -115,5 +115,54 @@ def test_trip_points_filters_and_sorts():
 
 def test_evaluate_vehicle_returns_every_metric():
     out = b.evaluate_vehicle([], [], version=2)
-    assert [r["metric"] for r in out] == [m.name for m in b.MONITORED]
+    assert [r["metric"] for r in out] == [m.name for m in b.MONITORED] + [b.MISFIRE_METRIC]
     assert all(r["status"] == "no_data" for r in out)
+
+
+# --- rules version 2: limits-only metrics and the misfire rule ---
+from datetime import datetime as _dt, timedelta as _td
+
+
+def _iso(i):
+    return (_dt(2026, 12, 1) + _td(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _metric(param):
+    return next(m for m in b.MONITORED if m.param == param)
+
+
+def test_limits_only_metrics_ignore_drift_and_check_the_limit():
+    atf = _metric("atf_temp_c")
+    warm_spell = [(_iso(i), 86.0) for i in range(10)] + [(_iso(10 + i), 100.0) for i in range(3)]
+    r = b.evaluate(atf, warm_spell)  # +14 C would be a shift for a drift metric
+    assert r["status"] == "ok" and "baseline" not in r
+    assert b.evaluate(atf, warm_spell + [(_iso(20), 106.0)])["flags"][0]["type"] == "out_of_range"
+    lock = _metric("lockup_pct")
+    assert b.evaluate(lock, [(_iso(0), 100.0)])["status"] == "ok"
+    assert b.evaluate(lock, [(_iso(0), 100.0), (_iso(1), 85.0)])["flags"][0]["type"] == "out_of_range"
+
+
+def test_rpm_ratio_flags_a_rise_of_more_than_0_3_only():
+    ratio = _metric("rpm_per_kph")
+    base = [(_iso(i), 17.2 + 0.01 * (i % 3)) for i in range(10)]
+    up = b.evaluate(ratio, base + [(_iso(10 + i), 17.6) for i in range(3)])
+    assert "shift" in {f["type"] for f in up["flags"]}
+    assert b.evaluate(ratio, base + [(_iso(10 + i), 17.4) for i in range(3)])["status"] == "ok"
+    assert b.evaluate(ratio, base + [(_iso(10 + i), 16.6) for i in range(3)])["status"] == "ok"  # down isn't slip
+
+
+def _mtrips(*cyl1, version=4):
+    return [{"trip_id": f"t{i}", "start": _iso(i), "summary_version": version,
+             "misfires": {"emission": n, "emission_cyl": [n, 0, 0, 1 if i == 0 else 0]}}
+            for i, n in enumerate(cyl1)]
+
+
+def test_repeat_cylinder_needs_3_of_the_last_5_trips():
+    r = b.evaluate_misfires(_mtrips(0, 0, 4, 0, 5, 1, 2), version=4)  # last 5: 4,0,5,1,2
+    assert r["status"] == "flagged"
+    assert r["flags"] == [{"type": "repeat_cylinder", "cylinder": 1, "value": 4, "trips_checked": 5,
+                           "misfires": 12}]
+    assert b.evaluate_misfires(_mtrips(3, 0, 0, 2, 0, 0, 1), version=4)["status"] == "ok"  # 2 of last 5
+    assert b.evaluate_misfires(_mtrips(1, 1), version=4)["status"] == "insufficient_data"
+    assert b.evaluate_misfires(_mtrips(1, 1, 1), version=3)["status"] == "no_data"  # other summary version
+    assert b.evaluate_misfires([{"trip_id": "x", "start": _iso(0), "summary_version": 4}], 4)["status"] == "no_data"

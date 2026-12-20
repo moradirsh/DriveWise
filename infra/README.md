@@ -47,6 +47,7 @@ cdk deploy                               # or: cdk deploy -c alert_email=you@exa
 ./run_baseline.sh mazda6   # run the baseline now and show the saved results
 ./run_report.sh mazda6 --claude   # send a report now; --claude forces a Claude call
 ./stats_url.sh            # print the view link and the upload link (creates the keys the first time)
+./fire_drill.sh           # fake fault -> rules -> report -> email -> page; cleans up after (--keep to look first)
 ```
 
 Claude key (one time, default provider): store your Anthropic API key in SSM. Never commit it or paste it anywhere else:

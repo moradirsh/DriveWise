@@ -27,7 +27,17 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 3  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP, + rpm_per_kph
+SUMMARY_VERSION = 4  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
+                     # + rpm_per_kph; 4: + recording quality on TRIP
+
+# Recording quality. Sensors the baseline rules judge (keep in step with
+# baseline.MONITORED; a test checks it) plus the context they need. A recording
+# missing one usually means the Car Scanner profile or sensor list changed.
+EXPECTED_PARAMS = ("speed_kph", "rpm", "coolant_temp_c", "ltft_b1_pct", "ctrl_module_v",
+                   "battery_soc_pct", "battery_resistance_mohm", "atf_temp_c", "lockup_pct")
+# rpm_per_kph is derived from rpm + speed, so it isn't listed.
+PAUSE_S = 60          # a gap this long is a pause (engine off mid-recording, or a lost connection)
+SLOW_INTERVAL_S = 4.0  # typical gap between speed readings above this = slow logging
 
 # Running counters (misfires since engine start): window stats of a running
 # count mean nothing, so summarize_trip skips them and misfire_stats() turns
@@ -161,6 +171,34 @@ def misfire_stats(readings):
         if any(c is not None for c in cyl):
             out[f"{kind}_cyl"] = [c or 0 for c in cyl]
     return out or None
+
+
+def recording_quality(readings):
+    """How well the recording was logged. Shown on the stats page; nothing is
+    dropped because of it (in real drives the long gaps were engine-off stops
+    with good data on both sides).
+
+    {"speed_interval_s": typical gap between speed readings, "longest_gap_s",
+     "gap_s": total time in gaps over MAX_GAP_S, "coverage_pct", "pauses": gaps >= PAUSE_S,
+     "missing": expected sensors with no readings, "slow": bool}
+    """
+    present = {r["parameter"] for r in readings if r["value"] is not None}
+    t = sorted(r["timestamp_ms"] / 1000 for r in readings
+               if r["parameter"] == "speed_kph" and r["value"] is not None)
+    out = {"missing": [p for p in EXPECTED_PARAMS if p not in present]}
+    if len(t) >= 2:
+        gaps = [b - a for a, b in zip(t, t[1:])]
+        span = t[-1] - t[0]
+        long_gaps = sum(g for g in gaps if g > MAX_GAP_S)
+        out.update({
+            "speed_interval_s": median(gaps),
+            "longest_gap_s": max(gaps),
+            "gap_s": long_gaps,
+            "coverage_pct": 100 * (1 - long_gaps / span) if span > 0 else 100.0,
+            "pauses": sum(g >= PAUSE_S for g in gaps),
+            "slow": median(gaps) > SLOW_INTERVAL_S,
+        })
+    return out
 
 
 def _band(kph):

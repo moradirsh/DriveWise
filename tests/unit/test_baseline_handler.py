@@ -97,7 +97,8 @@ def test_writes_one_base_item_per_monitored_metric():
     t = FakeTable(trip_items("car", 10))
     out = run(t, ["car"])
     bases = [k for k in t.items if k[1].startswith("BASE#")]
-    assert len(bases) == len(h.bl.MONITORED)
+    assert len(bases) == len(h.bl.MONITORED) + 1  # + the misfire rule
+    assert ("VEH#car", "BASE#misfires#trip") in t.items
     item = base(t, "car")
     assert item["status"] == "ok" and item["n_trips"] == 10
     assert item["summary_version"] == 2 and item["rules_version"] == h.bl.RULES_VERSION

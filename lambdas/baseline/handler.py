@@ -81,7 +81,7 @@ def run_vehicle(vehicle_id, table, now=None):
                                 ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
 
     results = bl.evaluate_vehicle(trips, summaries, version)
-    why = {m.name: m.why for m in bl.MONITORED}
+    why = {m.name: m.why for m in bl.MONITORED} | {bl.MISFIRE_METRIC: bl.MISFIRE_WHY}
     computed_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
         for r in results:

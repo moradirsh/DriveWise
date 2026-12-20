@@ -153,3 +153,30 @@ def test_no_misfire_sensors_means_none_and_counters_stay_out_of_summaries():
     assert misfire_stats([r(0, "rpm", 800)]) is None
     rs = _counter("misfire_emission_total", 0, 1) + [r(0, "coolant_temp_c", 90)]
     assert "misfire_emission_total" not in summarize_trip(rs)
+
+
+# --- recording quality ---
+from lambdas.ingest import trip_summary as ts
+from lambdas.ingest.trip_summary import recording_quality
+
+
+def test_quality_of_a_clean_recording():
+    rs = speeds(*([80] * 50), every_s=2) + [r(0, p, 1) for p in ts.EXPECTED_PARAMS if p != "speed_kph"]
+    q = recording_quality(rs)
+    assert q["missing"] == [] and q["pauses"] == 0 and not q["slow"]
+    assert q["speed_interval_s"] == 2 and q["coverage_pct"] == 100
+
+
+def test_quality_spots_pauses_slow_logging_and_missing_sensors():
+    rs = speeds(80, 80, 80, every_s=5) + speeds(80, 80, every_s=5, start=610)  # 10-min pause
+    q = recording_quality(rs)
+    assert q["pauses"] == 1 and q["longest_gap_s"] == 600 and q["slow"]
+    assert q["coverage_pct"] < 10
+    assert "battery_soc_pct" in q["missing"] and "speed_kph" not in q["missing"]
+    assert recording_quality([])["missing"] == list(ts.EXPECTED_PARAMS)  # no speed: just the missing list
+
+
+def test_expected_sensors_cover_everything_the_rules_judge():
+    from lambdas.baseline import baseline as bl
+    derived = {"rpm_per_kph"}  # computed from rpm + speed
+    assert {m.param for m in bl.MONITORED} - derived <= set(ts.EXPECTED_PARAMS)

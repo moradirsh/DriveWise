@@ -110,3 +110,27 @@ Code: `lambdas/baseline/baseline.py` (pure functions, no AWS). Tests:
   `summary_version`, `rules_version` and `computed_at`. Each run overwrites the
   previous one, so this is the current state, not a history. The report step
   (roadmap step 5) reads these.
+
+## Update (2026-12-20): rules version 2, transmission and misfires
+Four signals that were shown on the stats page as context are now judged. I
+picked the thresholds from my own data (34 trips with highway driving, 6 with
+the transmission sensors, 8 with misfire counters):
+
+| Metric | Rule | Why this threshold |
+|--------|------|--------------------|
+| RPM per km/h, warm highway | floor 0.3, bad = up | 17.17-17.26 on all 34 trips, so 0.3 (~2%) is over 3× the whole spread. Slipping can only raise it. New tyres can add up to ~0.5, which is what the service log is for. |
+| Lock-up %, warm cruise (trip mean) | limits only, ≥ 90% | 100% on every logged trip. A learned "normal" adds nothing to a value that should never move. |
+| ATF temperature, warm cruise | limits only, ≤ 105 °C | 86-95 °C so far, following the weather (~86 on cold mornings, ~95 on warm afternoons). A drift rule would false-alarm with the seasons until there's a summer and a winter of history. |
+| Misfires (TRIP item counts) | `repeat_cylinder`: the same cylinder on ≥ 3 of the last 5 trips | Most trips have 0, so the band method breaks (a band 0 wide flags any single misfire). Repeat misfires on one cylinder is the worn plug or coil pattern. |
+
+- **Limits-only metrics** (`Metric.drift = False`) skip the baseline,
+  `unusual_trip`, `shift` and `trend`, and only get `out_of_range`.
+- **`repeat_cylinder`** is reported as "keep an eye" (the same level as
+  `shift`), not "get it checked": a few misfires per trip is well below what
+  turns on the check-engine light.
+- Oil temperature, intake air temperature and outside temperature stay as
+  context. Oil temperature follows outside temperature (r = 0.87) and coolant
+  (r = 0.85), and coolant is already judged.
+- Run against my 35 drives, everything is `ok` except misfires: cylinder 1
+  misfired on 4 of the last 5 trips. That's the pattern the rule is for, not a
+  false alarm, so the first report after deploying will raise it.

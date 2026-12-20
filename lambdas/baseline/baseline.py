@@ -28,6 +28,16 @@ Checks, each producing a flag:
   trend         robust (Theil-Sen) slope over the last TREND_DAYS has moved the
                 value by at least the floor over that period (slow drift)
 
+Limits-only metrics (drift=False) skip the baseline, unusual_trip, shift and
+trend checks and only get out_of_range: for signals that should sit at a fixed
+value (lock-up) or that swing with the seasons (transmission fluid temp), a
+learned "normal" adds nothing or false-alarms.
+
+Misfires have their own rule (evaluate_misfires), on the per-trip counts
+stored on TRIP items:
+  repeat_cylinder  the same cylinder misfired on at least MISFIRE_MIN_TRIPS of
+                   the last MISFIRE_RECENT trips (the worn plug / coil pattern)
+
 Why both shift and trend: the reference window moves (REFERENCE_MAX trips), so
 it slowly absorbs a very gradual drift and the shift check stops seeing it.
 The trend check looks at the slope over months and catches exactly that case.
@@ -36,7 +46,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from statistics import median
 
-RULES_VERSION = 1        # bump when these rules change meaning; stored on every result
+RULES_VERSION = 2        # bump when these rules change meaning; stored on every result
+                         # 2: + transmission metrics, limits-only metrics, repeat_cylinder
 MIN_SAMPLES = 30        # a window needs >= 30 readings for its median to count (~1 min of data)
 MIN_TRIPS = 5            # reference trips needed before comparing anything to a baseline
 RECENT_TRIPS = 3         # median of 3 = at least 2 trips must agree for a shift
@@ -59,6 +70,7 @@ class Metric:
     high: float | None = None
     why: str = ""
     stat: str = "median"     # which per-trip window stat is the data point ("mean" for 0/100 flags like lock-up)
+    drift: bool = True       # False = fixed limits only (no baseline, shift or trend)
 
     @property
     def name(self):
@@ -88,7 +100,30 @@ MONITORED = [
            why="Battery internal resistance (car's own estimate) rises as the battery ages."),
     Metric("battery_soc_pct", "all", floor=10.0, direction="down", low=50,
            why="Battery state of charge; falling over weeks = battery or charging problem."),
+    # Transmission (rules version 2, thresholds picked 2026-12-20 from 34 trips).
+    Metric("rpm_per_kph", "warm_highway", floor=0.3, direction="up",
+           why="Engine RPM divided by speed in steady highway driving: top gear with the torque "
+               "converter locked. 17.17-17.26 on all 34 trips so far; slipping makes it rise. "
+               "New tyres can raise it by up to ~0.5 (speed comes from wheel rotation), so log "
+               "a tyre change in the service log."),
+    Metric("lockup_pct", "warm_cruise", floor=0, low=90, stat="mean", drift=False,
+           why="Share of steady-cruise time the torque converter lock-up clutch was engaged "
+               "(100% on every logged trip). Below 90% points to a worn lock-up clutch or a "
+               "solenoid problem. Fixed limit only: it should never drift."),
+    Metric("atf_temp_c", "warm_cruise", floor=0, high=105, drift=False,
+           why="Automatic transmission fluid temperature at steady cruise (86-95 C so far; it "
+               "follows the weather). Above 105 C the fluid ages fast. Fixed limit only until "
+               "there is a summer and a winter of history."),
 ]
+
+# Misfires (evaluate_misfires).
+MISFIRE_RECENT = 5
+MISFIRE_MIN_TRIPS = 3
+MISFIRE_METRIC = "misfires@trip"
+MISFIRE_WHY = ("Misfires the engine computer counted per trip, by cylinder. Flagged when the same "
+               "cylinder misfires on 3 or more of the last 5 trips: the classic early sign of a "
+               "worn spark plug or ignition coil (swapping that cylinder's coil with a neighbour "
+               "shows which: if the misfires move, it's the coil).")
 # Not monitored: STFT medians. Short-term trim swings around 0 and its trip
 # median was exactly 0.00 in every real cruise/highway window, so it carries
 # no information at trip level. LTFT holds the learned correction.
@@ -158,6 +193,10 @@ def evaluate(metric, points):
         flags.append({"type": "out_of_range", "value": latest,
                       "limits": [metric.low, metric.high]})
 
+    if not metric.drift:
+        out["status"] = "flagged" if flags else "ok"
+        return out
+
     reference = points[:-RECENT_TRIPS][-REFERENCE_MAX:]
     recent = [v for _, v in points[-RECENT_TRIPS:]]
     if len(reference) >= MIN_TRIPS:
@@ -202,6 +241,37 @@ def evaluate(metric, points):
     return out
 
 
+def evaluate_misfires(trips, version):
+    """repeat_cylinder check on the per-trip misfire counts (TRIP item "misfires",
+    emission-failure counter by cylinder), same result shape as evaluate()."""
+    logged = sorted((t for t in trips if int(t.get("summary_version", 1)) == version
+                     and (t.get("misfires") or {}).get("emission_cyl")), key=lambda t: t["start"])
+    out = {"metric": MISFIRE_METRIC, "param": "misfires", "window": "trip",
+           "n_trips": len(logged), "flags": []}
+    if not logged:
+        out["status"] = "no_data"
+        return out
+    last = logged[-1]
+    out["latest"] = {"start": last["start"], "value": int(last["misfires"].get("emission", 0))}
+    recent = logged[-MISFIRE_RECENT:]
+    per_cyl = [[int(c) for c in t["misfires"]["emission_cyl"]] for t in recent]
+    for i in range(max(len(c) for c in per_cyl)):
+        counts = [c[i] if i < len(c) else 0 for c in per_cyl]
+        trips_with = sum(n > 0 for n in counts)
+        if trips_with >= MISFIRE_MIN_TRIPS:
+            out["flags"].append({"type": "repeat_cylinder", "cylinder": i + 1, "value": trips_with,
+                                 "trips_checked": len(recent), "misfires": sum(counts)})
+    if out["flags"]:
+        out["status"] = "flagged"
+    elif len(logged) < MISFIRE_MIN_TRIPS:
+        out["status"] = "insufficient_data"
+    else:
+        out["status"] = "ok"
+    return out
+
+
 def evaluate_vehicle(trips, summaries, version, metrics=MONITORED):
-    """All monitored metrics for one vehicle. trips/summaries are raw DynamoDB items."""
-    return [evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]
+    """All monitored metrics for one vehicle, plus the misfire rule.
+    trips/summaries are raw DynamoDB items."""
+    return ([evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]
+            + [evaluate_misfires(trips, version)])

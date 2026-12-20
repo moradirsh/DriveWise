@@ -3,6 +3,9 @@
 
   GET <function url>/?k=<view key>[&v=<vehicle>][&r=30|90|365|all]
   GET <function url>/?u=<upload key>[...]   same page + "Upload drives" (ADR 0009)
+                                             and the service log's add/delete forms
+  POST <function url>/?u=<upload key>&v=<vehicle>   add or delete a service log note,
+                                             then 303 back to the page
 
 The URL itself is public, so the page is protected by long random keys kept
 in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
@@ -13,7 +16,9 @@ guessing costs one tiny Lambda call and reveals nothing. Keys are never logged.
 
 Reads: TRIP items, GSI1 summaries and BASE# results (DynamoDB), the newest
 report JSON under reports/vehicle_id=<id>/ (S3).
-Upload: the Lambda writes nothing itself. With the upload key it signs a
+Service log: the only thing the Lambda writes itself. One small JSON per
+note under notes/vehicle_id=<id>/ (the role can write nowhere else in S3).
+Upload: the Lambda writes no CSVs itself. With the upload key it signs a
 short-lived S3 POST policy, and the phone sends each CSV straight to S3 under
 raw/vehicle_id=<id>/, where the normal ingest path picks it up.
 """
@@ -24,8 +29,9 @@ import json
 import os
 import re
 import time
+import uuid
 from datetime import datetime, timezone
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 try:
     import stats as st
@@ -34,6 +40,9 @@ except ImportError:  # running from repo root (tests)
 
 VEHICLE_PREFIX = "raw/vehicle_id="
 REPORT_PREFIX = "reports/vehicle_id="
+NOTES_PREFIX = "notes/vehicle_id="
+MAX_NOTES = 500            # per vehicle; stops a runaway loop filling the bucket
+MAX_FORM_BYTES = 2048
 VEHICLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MIN_KEY_LEN = 32
 KEY_CACHE_S = 300          # a rotated key takes effect within 5 minutes
@@ -135,6 +144,69 @@ def latest_report(s3, bucket, vehicle_id):
     return json.loads(s3.get_object(Bucket=bucket, Key=newest)["Body"].read())
 
 
+def _note_keys(s3, bucket, vehicle_id):
+    prefix, keys, token = f"{NOTES_PREFIX}{vehicle_id}/", [], None
+    while True:
+        kw = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            kw["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kw)
+        keys += [o["Key"] for o in page.get("Contents", [])]
+        token = page.get("NextContinuationToken")
+        if not token:
+            return keys
+
+
+def load_notes(s3, bucket, vehicle_id):
+    """[{"id", "date", "text"}]. A note that can't be read or parsed is skipped."""
+    notes = []
+    for key in _note_keys(s3, bucket, vehicle_id):
+        note_id = key.rsplit("/", 1)[-1].removesuffix(".json")
+        if not st.NOTE_ID_RE.match(note_id):
+            continue
+        try:
+            body = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+            notes.append({"id": note_id, "date": str(body["date"]), "text": str(body["text"])})
+        except Exception:
+            continue
+    return notes
+
+
+def save_note(s3, bucket, vehicle_id, form, today):
+    """Add or delete one note from a posted form. Returns "added", "deleted" or "bad"."""
+    action = (form.get("action") or [""])[0]
+    if action == "delete":
+        note_id = (form.get("id") or [""])[0]
+        if not st.NOTE_ID_RE.match(note_id):
+            return "bad"
+        s3.delete_object(Bucket=bucket, Key=f"{NOTES_PREFIX}{vehicle_id}/{note_id}.json")
+        return "deleted"
+    if action != "add":
+        return "bad"
+    note = st.clean_note((form.get("date") or [""])[0], (form.get("note") or [""])[0], today)
+    if note is None or len(_note_keys(s3, bucket, vehicle_id)) >= MAX_NOTES:
+        return "bad"
+    when, text = note
+    note_id = f"{when:%Y-%m-%d}_{uuid.uuid4().hex[:8]}"
+    s3.put_object(Bucket=bucket, Key=f"{NOTES_PREFIX}{vehicle_id}/{note_id}.json",
+                  ContentType="application/json",
+                  Body=json.dumps({"date": f"{when:%Y-%m-%d}", "text": text,
+                                   "added_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    return "added"
+
+
+def _form(event):
+    body = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        try:
+            body = base64.b64decode(body).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+    if len(body.encode()) > MAX_FORM_BYTES:
+        return None
+    return parse_qs(body, keep_blank_values=True)
+
+
 def load(vehicle_id, table, s3, bucket):
     pk = f"VEH#{vehicle_id}"
     trips = _query_all(table, KeyConditionExpression="PK = :pk AND begins_with(SK, :p)",
@@ -176,8 +248,10 @@ def _s3_client():
 def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
     method = (event.get("requestContext") or {}).get("http", {}).get("method", "GET")
     qs = event.get("queryStringParameters") or {}
-    if method != "GET":
+    if method not in ("GET", "POST"):
         return NOT_FOUND
+    if method == "POST" and not qs.get("u"):
+        return NOT_FOUND  # only the upload key may change anything
     if qs.get("u"):
         can_upload = _matches(qs["u"], _secret("UPLOAD_KEY_PARAM", ssm))
         ok, auth = can_upload, {"u": qs["u"]}
@@ -205,16 +279,28 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
     def link(**params):
         return "?" + urlencode({**auth, **params})
 
+    if method == "POST":
+        form = _form(event)
+        today = (now or datetime.now(timezone.utc)).date()
+        result = "bad" if form is None else save_note(s3, bucket, vehicle_id, form, today)
+        print(json.dumps({"service_note": result, "vehicle": vehicle_id}))
+        # 303: the browser reloads the page with GET, so a refresh can't re-post.
+        return {"statusCode": 303, "body": "",
+                "headers": {"Location": link(v=vehicle_id, n=result) + "#service", "Cache-Control": "no-store",
+                            "Referrer-Policy": "no-referrer"}}
+
     started = time.monotonic()
     trips, summaries, base, report = load(vehicle_id, table, s3, bucket)
+    notes = load_notes(s3, bucket, vehicle_id)
     upload = upload_form(s3, bucket, vehicle_id) if can_upload else None
     page = st.build_page(vehicle_id, trips, summaries, base, report,
-                         now or datetime.now(timezone.utc), range_key, link, vehicles, upload)
+                         now or datetime.now(timezone.utc), range_key, link, vehicles, upload,
+                         notes, qs.get("n") if can_upload else None)
     hdrs = headers()
     if upload:
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(upload["url"]))
         script_hash = base64.b64encode(hashlib.sha256(st.UPLOAD_JS.encode()).digest()).decode()
-        hdrs = headers(f"form-action {origin}; connect-src {origin}; script-src 'sha256-{script_hash}'")
+        hdrs = headers(f"form-action 'self' {origin}; connect-src {origin}; script-src 'sha256-{script_hash}'")
     print(json.dumps({"stats_page": vehicle_id, "range": range_key, "trips": len(trips),
                       "upload": bool(upload), "ms": int((time.monotonic() - started) * 1000)}))
     return _response(200, page, hdrs)

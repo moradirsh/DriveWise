@@ -394,16 +394,21 @@ def test_stats_permissions_are_read_only_and_scoped(template):
     sts = _policy_statements(template, "StatsFn")
     actions = {a for st in sts for a in _actions(st)}
     assert {a for a in actions if a.startswith("dynamodb:")} == {"dynamodb:Query"}
-    assert not any(a.startswith(("s3:Delete", "dynamodb:Put", "dynamodb:Batch",
+    assert not any(a.startswith(("dynamodb:Put", "dynamodb:Batch",
                                  "dynamodb:Delete", "dynamodb:Update", "sns:", "bedrock"))
                    for a in actions)
-    put = [st for st in sts if any(a.startswith("s3:Put") for a in _actions(st))]
-    assert [_actions(st) for st in put] == [["s3:PutObject"]]  # to sign uploads (ADR 0009)
-    assert "/raw/*" in str(put[0]["Resource"]) and "reports" not in str(put[0]["Resource"])
+    put = [st for st in sts if any(a.startswith(("s3:Put", "s3:Delete")) for a in _actions(st))]
+    assert sorted(map(_actions, put)) == [["s3:PutObject"], ["s3:PutObject", "s3:DeleteObject"]]
+    sign = next(st for st in put if _actions(st) == ["s3:PutObject"])  # to sign uploads (ADR 0009)
+    assert "/raw/*" in str(sign["Resource"]) and "reports" not in str(sign["Resource"])
+    notes = next(st for st in put if "s3:DeleteObject" in _actions(st))  # service log: notes/ only
+    assert "/notes/*" in str(notes["Resource"])
+    assert "/raw/" not in str(notes["Resource"]) and "reports" not in str(notes["Resource"])
     get = [st for st in sts if "s3:GetObject" in _actions(st)]
-    assert len(get) == 1 and "/reports/*" in str(get[0]["Resource"])  # never raw/ CSVs
+    assert len(get) == 1 and "/reports/*" in str(get[0]["Resource"]) and "/notes/*" in str(get[0]["Resource"])
+    assert "/raw/" not in str(get[0]["Resource"])  # never the raw CSVs
     lst = [st for st in sts if "s3:ListBucket" in _actions(st)]
-    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*"]}}
+    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*", "notes/*"]}}
     ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
     assert len(ssm) == 1
     assert "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])

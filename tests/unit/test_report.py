@@ -267,3 +267,12 @@ def test_no_link_when_stats_page_not_configured():
     out, _, _, sns = run(SHIFT, state=[])  # STATS_URL unset
     assert out["status"] == "sent"
     assert "Charts for every metric" not in str(sns)
+
+
+def test_repeat_cylinder_is_keep_an_eye_and_explained_to_the_model():
+    from lambdas.report import report as rpt
+    r = [{"metric": "misfires@trip", "status": "flagged", "n_trips": 7,
+          "flags": [{"type": "repeat_cylinder", "cylinder": 1, "value": 4, "trips_checked": 5, "misfires": 12}]}]
+    assert rpt.severity(r) == "keep_an_eye"
+    flag = rpt.prompt_payload("car", r)["metrics"][0]["flags"][0]
+    assert flag["cylinder"] == 1 and "same cylinder" in flag["meaning"]

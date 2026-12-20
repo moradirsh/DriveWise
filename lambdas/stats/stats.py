@@ -19,7 +19,8 @@ script is UPLOAD_JS, sent only with the upload key and allowed by its hash
 (ADR 0009).
 """
 import json
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from html import escape
 from statistics import median
 
@@ -70,21 +71,9 @@ SHORT_TRIP_S = 15 * 60  # short trips don't fully recharge the battery
 # Transmission: rpm_per_kph is derived (works on any recording); ATF temperature
 # and lock-up are Mazda readings logged since 2026-12-16. Context until rules
 # are chosen for them.
-TRANSMISSION = [
-    bl.Metric("rpm_per_kph", "warm_highway", floor=0,
-              why="Engine RPM divided by speed during steady highway driving, i.e. top gear with the "
-                  "torque converter locked. It stays almost constant on a healthy transmission; "
-                  "slipping makes it rise. New or worn tyres also shift it slightly (speed comes "
-                  "from wheel rotation)."),
-    bl.Metric("atf_temp_c", "warm_cruise", floor=0,
-              why="Automatic transmission fluid temperature at steady cruise (trip median). Around "
-                  "85-95 °C is normal once warm. Running hot (well over 105 °C) ages the fluid fast; "
-                  "a slow rise over months can mean a cooling or slipping problem."),
-    bl.Metric("lockup_pct", "warm_cruise", floor=0, stat="mean",
-              why="Share of steady-cruise time the torque converter lock-up clutch was engaged. "
-                  "At a steady 60-110 km/h it should be locked nearly all the time; a falling share "
-                  "can mean a worn lock-up clutch or a solenoid problem."),
-]
+# Transmission: judged by the rules since rules version 2 (baseline.MONITORED).
+TRANSMISSION_PARAMS = ("rpm_per_kph", "lockup_pct", "atf_temp_c")
+TRANSMISSION = [m for m in bl.MONITORED if m.param in TRANSMISSION_PARAMS]
 TITLES.update({"rpm_per_kph@warm_highway": "Top-gear RPM per km/h, highway",
                "atf_temp_c@warm_cruise": "Transmission fluid temp, cruise",
                "lockup_pct@warm_cruise": "Torque converter locked, cruise"})
@@ -92,14 +81,12 @@ TITLES.update({"rpm_per_kph@warm_highway": "Top-gear RPM per km/h, highway",
 CHART_PARAMS = sorted({m.param for m in bl.MONITORED} | {m.param for m in CONTEXT}
                       | {m.param for m in TRANSMISSION})
 
-# Misfires: per-trip totals from TRIP items (ingest's misfire_stats). Context.
+# Misfires: per-trip totals from TRIP items (ingest's misfire_stats), judged by
+# baseline.evaluate_misfires (repeat_cylinder).
 MISFIRES = bl.Metric(
     "misfires", "trip", floor=0,
-    why="Misfires the engine computer counted during each trip (its emission-failure counter), "
-        "with the split by cylinder. An occasional one is normal. Watch for misfires that keep "
-        "landing on the same cylinder trip after trip: that is the classic early sign of a worn "
-        "spark plug or ignition coil. The catalyst-damaging counter is the computer's "
-        "higher-rate classification of misfires, shown alongside, not added on top.")
+    why=bl.MISFIRE_WHY + " The catalyst-damaging counter is the computer's higher-rate "
+        "classification of misfires, shown alongside, not added on top.")
 TITLES["misfires@trip"] = "Misfires per trip"
 
 SHORT = {
@@ -110,6 +97,9 @@ SHORT = {
     "ctrl_module_v@all": "Charging",
     "battery_resistance_mohm@all": "Battery resist.",
     "battery_soc_pct@all": "Battery charge",
+    "rpm_per_kph@warm_highway": "RPM per km/h",
+    "lockup_pct@warm_cruise": "Lock-up",
+    "atf_temp_c@warm_cruise": "Trans. fluid",
 }
 
 UNIT_LABEL = {"degC": "°C", "%": "%", "V": "V", "mOhm": "mΩ", "rpm/kph": "rpm per km/h"}
@@ -175,9 +165,10 @@ def _anchor(name):
     return "m-" + name.replace("@", "-").replace("_", "-")
 
 
-def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None):
+def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None, marks=()):
     """points = [(datetime, value)], oldest first. band = (low, high, center) or None.
-    trend = (slope per day, intercept) from trend_line(), or None."""
+    trend = (slope per day, intercept) from trend_line(), or None.
+    marks = [(datetime, number, text)]: service log notes, drawn as numbered dashed lines."""
     if not points:
         return '<p class="empty">No trips with enough data in this range.</p>'
     values = [v for _, v in points]
@@ -221,6 +212,11 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="",
             parts.append(f'<line class="limit" x1="{ML}" x2="{W - MR}" y1="{y(lim):.1f}" y2="{y(lim):.1f}"/>'
                          f'<text class="tick" x="{W - MR - 2}" y="{y(lim) - 4:.1f}" text-anchor="end">'
                          f'limit {_fmt(lim)}</text>')
+    for when, num, text in marks:
+        if t0 <= when <= t1:
+            parts.append(f'<line class="mark" x1="{x(when):.1f}" x2="{x(when):.1f}" y1="{MT}" y2="{H - MB}">'
+                         f'<title>{when:%b %d}: {escape(text)}</title></line>'
+                         f'<text class="marknum" x="{x(when) + 3:.1f}" y="{MT + 9}">{num}</text>')
     if len(points) > 1:
         path = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in points)
         parts.append(f'<polyline class="line" points="{path}"/>')
@@ -273,6 +269,8 @@ FLAG_TEXT = {
     "unusual_trip": lambda f, u: f"Latest trip was unusual: {float(f['delta']):+.1f} {u} from normal.",
     "shift": lambda f, u: f"Recent trips moved {float(f['delta']):+.1f} {u} from normal.",
     "trend": lambda f, u: f"Drifting {float(f['change_per_30d']):+.1f} {u} a month.",
+    "repeat_cylinder": lambda f, u: (f"Cylinder {int(f['cylinder'])} misfired on {int(f['value'])} "
+                                     f"of the last {int(f['trips_checked'])} trips."),
 }
 
 
@@ -337,7 +335,7 @@ def _status_chip(base, n_points):
     return '<span class="chip info">No data yet</span>'
 
 
-def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
+def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True, marks=()):
     title = TITLES.get(metric.name, metric.name)
     band, facts = None, []
     b = (base or {}).get("baseline")
@@ -361,7 +359,7 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True):
             f'<h2>{escape(title)}</h2>{chip}</div>'
             f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}</p>'
             f'<p class="facts">{escape(" · ".join(facts))}</p>'
-            f'{svg_chart(points, t0, t1, band, limits, unit, title, trend)}'
+            f'{svg_chart(points, t0, t1, band, limits, unit, title, trend, marks)}'
             f'{_info_popover(metric, title, rows)}</section>')
 
 
@@ -377,14 +375,67 @@ def _driving_points(trips, key, days, now, field="driving"):
     return sorted(pts)
 
 
-def _misfire_card(trips, days, now, t0, t1):
+PARAM_NAMES = {"speed_kph": "speed", "rpm": "RPM", "coolant_temp_c": "coolant", "ltft_b1_pct": "fuel trim",
+               "ctrl_module_v": "voltage", "battery_soc_pct": "battery charge",
+               "battery_resistance_mohm": "battery resistance",
+               "atf_temp_c": "transmission fluid temp", "lockup_pct": "lock-up"}
+
+
+def _quality_card(trips, days, now, max_listed=5):
+    """Recording quality (ingest's recording_quality): flags recordings that
+    paused, logged slowly or lost judged sensors. Informational only."""
+    picked = sorted((t for t in trips if t.get("quality")
+                     and (not days or _parse(t["start"]) >= now - timedelta(days=days))),
+                    key=lambda t: t["start"])
+    head = '<section class="card" id="m-quality"><div class="head"><h2>Recording quality</h2></div>'
+    if not picked:
+        return head + '<p class="empty">No quality data yet (added when trips are ingested or reprocessed).</p></section>'
+    issues, lost_count, prev_missing = [], 0, None
+    for t in picked:
+        q, said = t["quality"], []
+        # Only sensors the previous recording had: a sensor list change is flagged on the
+        # first trip after it, and trips from before a sensor was ever logged stay quiet.
+        lost = [p for p in q.get("missing", []) if prev_missing is not None and p not in prev_missing]
+        prev_missing = set(q.get("missing", []))
+        if lost:
+            lost_count += 1
+            said.append("lost " + ", ".join(PARAM_NAMES.get(p, p) for p in lost))
+        if q.get("slow"):
+            said.append(f"slow logging ({float(q['speed_interval_s']):.1f} s between readings)")
+        if int(q.get("pauses", 0)):
+            said.append(f"paused {float(q['longest_gap_s']) / 60:.1f} min")
+        if said:
+            issues.append((t, said))
+    q = [t["quality"] for t in picked]
+    intervals = sorted(float(x["speed_interval_s"]) for x in q if x.get("speed_interval_s") is not None)
+    typical = f"{median(intervals):.1f} s" if intervals else "–"
+    stats = [("Recordings", f"{len(picked)}"), ("Typical read", typical),
+             ("Paused", f"{sum(int(x.get('pauses', 0)) > 0 for x in q)}"),
+             ("Slow", f"{sum(bool(x.get('slow')) for x in q)}"),
+             ("Lost sensors", f"{lost_count}")]
+    cells = "".join(f'<div><span class="tname">{k}</span><span class="tval">{v}</span></div>' for k, v in stats)
+    if not issues:
+        says = f'<p class="says">All {len(picked)} recordings look complete.</p>'
+    else:
+        rows = "".join(f"<li>{_parse(t['start']):%b %d %H:%M}: {escape('; '.join(s))}</li>"
+                       for t, s in reversed(issues[-max_listed:]))
+        more = f" (latest {max_listed} shown)" if len(issues) > max_listed else ""
+        says = (f'<p class="says">{len(picked) - len(issues)} of {len(picked)} recordings look complete. '
+                f'Worth a look{more}:</p><ul class="issues">{rows}</ul>')
+    return (head + f'<div class="kpis">{cells}</div>{says}'
+            '<p class="meta">A pause is usually the engine switched off mid-recording; the data on both '
+            'sides is still used. A lost sensor (logged on the previous trip, not this one) usually '
+            'means the Car Scanner profile or sensor list changed. Nothing here changes the rules: it only says how far to trust a trip.</p></section>')
+
+
+def _misfire_card(trips, days, now, t0, t1, marks=(), base=None):
     picked = sorted((t for t in trips if t.get("misfires", {}).get("emission") is not None
                      and (not days or _parse(t["start"]) >= now - timedelta(days=days))),
                     key=lambda t: t["start"])
     points = _driving_points(picked, "emission", days, now, field="misfires")
     title = TITLES[MISFIRES.name]
     head = (f'<section class="card" id="{_anchor(MISFIRES.name)}"><div class="head">'
-            f'<h2>{escape(title)}</h2><span class="chip info">Context</span></div>')
+            f'<h2>{escape(title)}</h2>{_status_chip(base, len(picked))}</div>')
     if not picked:
         return (head + '<p class="empty">No misfire readings yet (needs the misfire sensors '
                 'in Car Scanner\'s active list).</p></section>')
@@ -405,6 +456,8 @@ def _misfire_card(trips, days, now, t0, t1):
                      else ", spread across cylinders.")
         else:
             says += "."
+    if (base or {}).get("status") == "flagged":
+        says = describe(MISFIRES, points, base, "", None, None) + " " + says
     facts = []
     if cyl:
         facts.append("By cylinder: " + " · ".join(f"{i + 1}: {c}" for i, c in enumerate(cyl)))
@@ -415,7 +468,7 @@ def _misfire_card(trips, days, now, t0, t1):
         + "</td></tr>"
         for t, x in reversed(list(zip(picked, m))))
     return (head + f'<p class="says">{escape(says)}</p><p class="facts">{escape(" · ".join(facts))}</p>'
-            f'{svg_chart(points, t0, t1, unit="misfires", label=title)}'
+            f'{svg_chart(points, t0, t1, unit="misfires", label=title, marks=marks)}'
             f'{_info_popover(MISFIRES, title, rows)}</section>')
 
 
@@ -558,6 +611,63 @@ def _upload_block(upload):
             f'<script>{UPLOAD_JS}</script>')
 
 
+# Service log (notes like "new spark plugs"), added from the upload-key page.
+NOTE_MAX_CHARS = 120
+NOTE_ID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_[0-9a-f]{8}$")
+NOTE_MESSAGES = {"added": "Note added.", "deleted": "Note deleted.",
+                 "bad": "Not saved: needs a date (not in the future) and a short note."}
+
+
+def clean_note(date_text, text, today):
+    """(date, text) for a valid note, else None. Text is collapsed to one line
+    with control characters removed; it is escaped again wherever it is shown."""
+    try:
+        when = date.fromisoformat((date_text or "").strip())
+    except ValueError:
+        return None
+    text = " ".join("".join(c for c in (text or "") if c.isprintable() or c.isspace()).split())
+    if not text or len(text) > NOTE_MAX_CHARS or not date(2000, 1, 1) <= when <= today + timedelta(days=1):
+        return None
+    return when, text
+
+
+def note_marks(notes):
+    """[(datetime, number, text)], numbered oldest first so numbers stay put across ranges."""
+    ordered = sorted(notes, key=lambda n: (n["date"], n["id"]))
+    return [(datetime.fromisoformat(n["date"]).replace(hour=12, tzinfo=timezone.utc), i, n["text"])
+            for i, n in enumerate(ordered, start=1)]
+
+
+def _service_card(notes, now, action=None, message=None):
+    """The notes, newest first. action = the form URL (upload key only) to add or delete."""
+    marks = {n["id"]: num for n, (_, num, _) in zip(sorted(notes, key=lambda n: (n["date"], n["id"])),
+                                                      note_marks(notes))}
+    rows = []
+    for n in sorted(notes, key=lambda n: (n["date"], n["id"]), reverse=True):
+        delete = ""
+        if action:
+            delete = (f'<form class="inline" method="post" action="{escape(action)}">'
+                      '<input type="hidden" name="action" value="delete">'
+                      f'<input type="hidden" name="id" value="{escape(n["id"])}">'
+                      '<button class="x" type="submit" aria-label="Delete note">✕</button></form>')
+        rows.append(f'<li><span class="marknum">{marks[n["id"]]}</span> '
+                    f'{datetime.fromisoformat(n["date"]):%b %d %Y}: {escape(n["text"])}{delete}</li>')
+    body = (f'<ul class="notes">{"".join(rows)}</ul>' if rows else
+            '<p class="empty">Nothing logged yet. Oil changes, new plugs, new tyres, a new battery: '
+            'logging them explains jumps in the charts.</p>')
+    add = ""
+    if action:
+        add = (f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="add">'
+               f'<input type="date" name="date" value="{now:%Y-%m-%d}" required>'
+               f'<input class="note" name="note" maxlength="{NOTE_MAX_CHARS}" required '
+               'placeholder="e.g. New spark plugs"><button type="submit">Add</button></form>')
+    elif not rows:
+        body = '<p class="empty">Nothing logged yet (notes are added from the upload link).</p>'
+    msg = f'<p class="meta" role="status">{escape(NOTE_MESSAGES[message])}</p>' if message in NOTE_MESSAGES else ""
+    return (f'<section class="card" id="service"><h2>Service log</h2>{msg}{body}{add}'
+            '<p class="meta">Each note is a numbered dashed line on every chart.</p></section>')
+
+
 CSS = """
 :root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--muted:#666;--grid:#e4e4e4;
 --series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666;
@@ -595,6 +705,12 @@ background:var(--surface);padding:4px 0}
 .close{background:none;border:0;color:var(--muted);font-size:18px;padding:4px 8px;cursor:pointer}
 table{border-collapse:collapse;margin-top:6px}td,th{padding:2px 12px 2px 0;text-align:left}
 .empty{color:var(--muted);font-size:13px}
+.issues{margin:4px 0 8px;padding-left:18px;font-size:13px}.issues li{margin:2px 0}
+.mark{stroke:var(--muted);stroke-width:1;stroke-dasharray:2 3}.marknum{fill:var(--muted);font-size:10px;font-weight:600}
+.notes{list-style:none;margin:6px 0;padding:0}.notes li{display:flex;align-items:center;gap:6px;margin:3px 0}
+.notes .marknum{color:var(--muted);font-size:12px;min-width:1.2em}
+form.inline{display:inline;margin:0 0 0 auto}.x{background:none;color:var(--muted);padding:2px 8px;font-size:14px}
+input.note{flex:1;min-width:10em;font-size:15px;padding:6px}input[type=date]{font-size:15px;padding:5px}
 .says{margin:6px 0 2px}
 .trend{stroke:var(--text);stroke-width:2;opacity:.55;stroke-linecap:round}
 .spark{fill:none;stroke:var(--series);stroke-width:1.5;vector-effect:non-scaling-stroke}
@@ -617,9 +733,10 @@ button:disabled{opacity:.5}
 
 
 def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=DEFAULT_RANGE,
-               link=lambda **kw: "?", vehicles=(), upload=None):
+               link=lambda **kw: "?", vehicles=(), upload=None, notes=(), note_message=None):
     """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key.
-    upload = handler.upload_form() output to show the upload card, or None."""
+    upload = handler.upload_form() output to show the upload card (and the
+    service log's add/delete forms), or None. notes = [{"id", "date", "text"}]."""
     range_key = range_key if range_key in RANGES else DEFAULT_RANGE
     days = RANGES[range_key][1]
     version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
@@ -627,7 +744,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
     units = _units(summaries)
 
     all_points = {}
-    for m in list(bl.MONITORED) + CONTEXT + TRANSMISSION:
+    for m in list(bl.MONITORED) + CONTEXT:
         pts = [(_parse(t), v) for t, v in bl.trip_points(trips, summaries, m, version)]
         if days:
             pts = [(t, v) for t, v in pts if t >= now - timedelta(days=days)]
@@ -647,17 +764,22 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
     other = "".join(f' · <a href="{escape(link(r=range_key, v=v))}">{escape(v)}</a>'
                     for v in vehicles if v != vehicle_id)
 
+    marks = note_marks(notes)
+
     def cards(metrics, monitored, extra=""):
         return '<div class="cols">' + "".join(_card(m, all_points[m.name], base_by_metric.get(m.name),
-                             units.get(m.param, ""), t0, t1, monitored) for m in metrics) + extra + "</div>"
+                             units.get(m.param, ""), t0, t1, monitored, marks=marks)
+                             for m in metrics) + extra + "</div>"
 
     tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
                     for m in bl.MONITORED)
     driving_cards = "".join(
         _card(m, _driving_points(committed, m.param, days, now), None,
-              {"distance_km": "km", "top_speed_kph": "km/h"}[m.param], t0, t1, False, show_trend=False)
+              {"distance_km": "km", "top_speed_kph": "km/h"}[m.param], t0, t1, False, show_trend=False,
+              marks=marks)
         for m in DRIVING)
-    engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))]
+    engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))
+              and m.param not in TRANSMISSION_PARAMS]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
     last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
     return (
@@ -671,11 +793,13 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
-        f'<h3>Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1))}'
-        f'<h3>Transmission</h3>{cards(TRANSMISSION, False)}'
+        f'{_service_card(notes, now, link(v=vehicle_id) if upload else None, note_message)}'
+        f'<h3>Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1, marks,
+                                                         base_by_metric.get(MISFIRES.name)))}'
+        f'<h3>Transmission</h3>{cards(TRANSMISSION, True)}'
         f'<h3>Electrical</h3>{cards(electrical, True)}'
         f'<h3>Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'
-        f'<h3>Context (not judged)</h3>{cards(CONTEXT, False)}'
+        f'<h3>Context (not judged)</h3>{cards(CONTEXT, False, _quality_card(committed, days, now))}'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
         'Dark line = trend over the trips shown (needs 10+ trips over 4+ weeks). '

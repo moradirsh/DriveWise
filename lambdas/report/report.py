@@ -15,7 +15,7 @@ import json
 # Severity per flag type, worst first. Fixed limits broken = get it checked;
 # a sustained change = keep an eye on it; one odd trip = just information.
 SEVERITY = {"out_of_range": "get_it_checked", "shift": "keep_an_eye",
-            "trend": "keep_an_eye", "unusual_trip": "info"}
+            "trend": "keep_an_eye", "unusual_trip": "info", "repeat_cylinder": "keep_an_eye"}
 SEVERITY_ORDER = ["get_it_checked", "keep_an_eye", "info", "all_good"]
 
 REPORT_SCHEMA = {
@@ -67,6 +67,8 @@ FLAG_MEANINGS = {
     "unusual_trip": "the latest trip differs from this car's normal (could be a one-off)",
     "shift": "at least 2 of the last 3 trips moved away from this car's normal",
     "trend": "a slow, steady drift over the last weeks",
+    "repeat_cylinder": "the same cylinder misfired on several of the last few trips "
+                       "(value = trips with misfires on that cylinder, out of trips_checked)",
 }
 
 

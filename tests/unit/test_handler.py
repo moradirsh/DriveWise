@@ -73,6 +73,7 @@ def test_trip_gets_misfire_totals_when_logged(tmp_path):
     h.ingest_object("b", KEY, s3=FakeS3(src), table=t, tmp_dir=str(work))
     [trip] = [it for (_, sk), it in t.items.items() if sk.startswith("TRIP#")]
     assert trip["misfires"] == {"emission": 2}
+    assert "quality" in trip and trip["quality"]["coverage_pct"] > 0
     assert not any("misfire" in sk for _, sk in t.items)  # no per-window summary for counters
 
 

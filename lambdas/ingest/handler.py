@@ -87,6 +87,7 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
         summary = ts.summarize_trip(readings)
         driving = ts.driving_stats(readings)
         misfires = ts.misfire_stats(readings)
+        quality = ts.recording_quality(readings)
         with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
             for param, s in summary.items():
                 bw.put_item(Item=to_ddb({
@@ -108,6 +109,7 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
                     "summary_version": version,
                     **({"driving": driving} if driving else {}),
                     **({"misfires": misfires} if misfires else {}),
+                    "quality": quality,
                 }),
                 # New trip, or one summarized by an older version (items written
                 # before versioning have no summary_version = version 1).
