@@ -13,7 +13,8 @@ driving_stats() is separate: one set of trip-level numbers about how the car
 was driven (distance, speeds, time split, hard braking), stored on the TRIP
 item. Shown on the stats page, never judged by the baseline rules.
 misfire_stats() likewise turns the ECU's running misfire counters into one
-total per trip (overall and per cylinder), also stored on the TRIP item.
+total per trip (overall and per cylinder), also stored on the TRIP item, with
+the conditions at each misfire (misfire_events) for the stats page's issue view.
 Context (coolant, speed, rpm) is matched "as-of": the latest context sample at
 or before the reading, ignored if older than CONTEXT_MAX_AGE_S.
 """
@@ -27,8 +28,8 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 4  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
-                     # + rpm_per_kph; 4: + recording quality on TRIP
+SUMMARY_VERSION = 5  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
+                     # + rpm_per_kph; 4: + recording quality on TRIP; 5: + misfire events
 
 # Recording quality. Sensors the baseline rules judge (keep in step with
 # baseline.MONITORED; a test checks it) plus the context they need. A recording
@@ -146,7 +147,8 @@ def misfire_stats(readings):
     """Per-trip misfire totals from the ECU's running counters, or None if the
     recording has no misfire readings.
 
-    {"emission": n, "catalyst": n, "emission_cyl": [c1..c4], "catalyst_cyl": [c1..c4]}
+    {"emission": n, "catalyst": n, "emission_cyl": [c1..c4], "catalyst_cyl": [c1..c4],
+     "events": misfire_events(), only when there were any}
     Emission-failure and catalyst-damaging are two ECU classifications (the
     catalyst one is a higher misfire rate), not separate events to add up.
     """
@@ -170,7 +172,71 @@ def misfire_stats(readings):
             out[kind] = t
         if any(c is not None for c in cyl):
             out[f"{kind}_cyl"] = [c or 0 for c in cyl]
+    events = misfire_events(readings) if out else []
+    if events:
+        out["events"] = events
     return out or None
+
+
+# Misfire events: each time a cylinder's counter goes up, what the engine was doing.
+MAX_EVENTS = 100        # per trip; a badly misfiring engine would otherwise make huge items
+STEADY_KPH_PER_S = 1.0  # same as CRUISE_MAX_ACCEL
+
+
+def _context(series, t_ms):
+    hit = series.asof(t_ms)
+    return None if hit is None else round(hit[1], 1)
+
+
+def _driving_state(speed, t_ms):
+    """idle / steady / accelerating / decelerating from the speed samples around t_ms, or None."""
+    hit = speed.asof(t_ms)
+    if hit is None:
+        return None
+    i, v = hit
+    if v <= IDLE_SPEED_MAX:
+        return "idle"
+    if i == 0:
+        return None
+    dt = (speed.t[i] - speed.t[i - 1]) / 1000
+    if not 0 < dt <= CONTEXT_MAX_AGE_S:
+        return None
+    rate = (v - speed.v[i - 1]) / dt
+    return "accelerating" if rate > STEADY_KPH_PER_S else "decelerating" if rate < -STEADY_KPH_PER_S else "steady"
+
+
+def misfire_events(readings):
+    """[{"t_s", "cyl", "n", "coolant_c", "rpm", "speed_kph", "load_pct", "state"}], oldest first.
+
+    One event per increase of a cylinder's emission-failure counter (a drop is an
+    engine restart: the new value counts, as in _counter_total). t_s is seconds
+    since the recording started. Context values are None when not logged nearby.
+    Counters are read every few seconds, so this is "around the time", not exact.
+    Misfires counted before the recording started land on the first reading."""
+    if not readings:
+        return []
+    t_start = min(r["timestamp_ms"] for r in readings)
+    series = {}
+    for r in readings:
+        if r["value"] is not None:
+            series.setdefault(r["parameter"], []).append((r["timestamp_ms"], r["value"]))
+    speed = _Series(series.get("speed_kph", []))
+    ctx = {name: _Series(series.get(param, [])) for name, param in
+           (("coolant_c", "coolant_temp_c"), ("rpm", "rpm"), ("load_pct", "engine_load_pct"))}
+    events = []
+    for cyl in range(1, CYLINDERS + 1):
+        prev = 0
+        for t, v in sorted(series.get(f"misfire_emission_cyl{cyl}", [])):
+            if v < 0:
+                continue
+            n = int(v - prev if v >= prev else v)
+            prev = v
+            if n > 0:
+                ev = {"t_s": round((t - t_start) / 1000), "cyl": cyl, "n": n,
+                      "speed_kph": _context(speed, t), "state": _driving_state(speed, t)}
+                ev.update({name: _context(s, t) for name, s in ctx.items()})
+                events.append(ev)
+    return sorted(events, key=lambda e: (e["t_s"], e["cyl"]))[:MAX_EVENTS]
 
 
 def recording_quality(readings):

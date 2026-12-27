@@ -165,10 +165,12 @@ def _anchor(name):
     return "m-" + name.replace("@", "-").replace("_", "-")
 
 
-def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None, marks=()):
+def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None, marks=(),
+              period=None):
     """points = [(datetime, value)], oldest first. band = (low, high, center) or None.
     trend = (slope per day, intercept) from trend_line(), or None.
-    marks = [(datetime, number, text)]: service log notes, drawn as numbered dashed lines."""
+    marks = [(datetime, number, text)]: service log notes, drawn as numbered dashed lines.
+    period = (start, end) datetimes to shade (an issue's period), or None."""
     if not points:
         return '<p class="empty">No trips with enough data in this range.</p>'
     values = [v for _, v in points]
@@ -202,6 +204,11 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="",
                      f'<text class="tick" x="{ML - 6}" y="{y(tick) + 4:.1f}" text-anchor="end">{tick:.{tick_dp}f}</text>')
     parts.append(f'<text class="tick" x="{ML}" y="{H - 6}">{t0:%b %d}</text>'
                  f'<text class="tick" x="{W - MR}" y="{H - 6}" text-anchor="end">{t1:%b %d}</text>')
+    if period:
+        sa, sb = max(period[0], t0), min(period[1], t1)
+        if sa < sb:
+            parts.append(f'<rect class="issuespan" x="{x(sa):.1f}" y="{MT}" width="{max(x(sb) - x(sa), 2):.1f}" '
+                         f'height="{H - MT - MB}"/>')
     if band:
         b_lo, b_hi, center = band
         parts.append(f'<rect class="band" x="{ML}" y="{y(b_hi):.1f}" width="{W - ML - MR}" '
@@ -535,11 +542,12 @@ def _info_popover(metric, title, rows):
     it opens over the page instead of pushing the layout down, closes on a tap
     outside, and needs no JavaScript, so the view page stays script-free."""
     pid = "pop-" + _anchor(metric.name)
-    return (f'<button class="more" type="button" popovertarget="{pid}">What is this? / data</button>'
+    return (f'<button class="more" type="button" popovertarget="{pid}">{"What is this? / data" if rows else "What is this?"}</button>'
             f'<div class="pop" id="{pid}" popover><div class="pophead"><h2>{escape(title)}</h2>'
             f'<button class="close" type="button" popovertarget="{pid}" popovertargetaction="hide" '
             f'aria-label="Close">✕</button></div><p>{escape(metric.why)}</p>'
-            f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table></div>')
+            + (f'<table><tr><th>Trip (UTC)</th><th>Value</th></tr>{rows}</table>' if rows else "")
+            + '</div>')
 
 
 def _report_block(report):
@@ -668,6 +676,340 @@ def _service_card(notes, now, action=None, message=None):
             '<p class="meta">Each note is a numbered dashed line on every chart.</p></section>')
 
 
+# Issues: what the nightly rules flagged, kept across nights (baseline.update_issues).
+# The main page lists open ones and ones closed in the last ISSUE_KEEP_DAYS; each
+# links to an issue page that gathers the evidence in one place. Every number on
+# it is computed here from stored data; only the report text comes from Claude.
+ISSUE_KEEP_DAYS = 30
+ISSUE_CONTEXT_DAYS = 30   # the issue page's charts start this long before the evidence
+EVIDENCE_ROWS = 20
+BEFORE_TRIPS = 5          # before/after compares a note's last 5 trips before with all trips after
+METRICS = {m.name: m for m in bl.MONITORED} | {MISFIRES.name: MISFIRES}
+WINDOW_NAMES = {"warm_cruise": "cruise", "warm_highway": "highway", "warm_idle": "idle", "all": "whole trip"}
+
+
+def issue_cylinders(issue):
+    return sorted({int(f["cylinder"]) for f in issue.get("flags", []) if f.get("cylinder") is not None})
+
+
+def issue_title(issue):
+    if issue["metric"] == MISFIRES.name:
+        cyl = issue_cylinders(issue)
+        if cyl:
+            return f"Cylinder {' and '.join(str(c) for c in cyl)} misfires"
+    return TITLES.get(issue["metric"], issue["metric"])
+
+
+def pick_issue(issues, metric):
+    """The newest issue for a metric (open or closed), or None."""
+    mine = [i for i in issues if i.get("metric") == metric]
+    return max(mine, key=lambda i: i["opened"]) if mine else None
+
+
+def visible_issues(issues, now):
+    """Open issues, then ones closed in the last ISSUE_KEEP_DAYS, newest first."""
+    keep = [i for i in issues if i.get("status") == "open"
+            or (i.get("closed") and _parse(i["closed"]) >= now - timedelta(days=ISSUE_KEEP_DAYS))]
+    latest = {}
+    for i in sorted(keep, key=lambda i: i["opened"]):
+        latest[i["metric"]] = i  # one row per metric: the newest
+    newest_first = sorted(latest.values(), key=lambda i: i["opened"], reverse=True)
+    return sorted(newest_first, key=lambda i: i.get("status") != "open")  # stable: open ones first
+
+
+def _issue_status(issue):
+    if issue.get("status") == "open":
+        return (f'<span class="chip bad">Open</span>',
+                f'evidence since {_parse(issue["since"]):%b %d} · flagged since {_parse(issue["opened"]):%b %d}')
+    return ('<span class="chip ok">Resolved</span>',
+            f'{_parse(issue["since"]):%b %d} to {_parse(issue["closed"]):%b %d}, ok for {bl.CLOSE_AFTER_DAYS + 1} nights since')
+
+
+def _issues_strip(issues, now, link_for):
+    shown = visible_issues(issues, now)
+    if not shown:
+        return ""
+    rows = []
+    for i in shown:
+        chip, when = _issue_status(i)
+        rows.append(f'<li><a href="{escape(link_for(i["metric"]))}">{escape(issue_title(i))}</a> {chip}'
+                    f'<span class="meta">{escape(when)}</span></li>')
+    return (f'<section class="card" id="issues"><h2>Issues</h2><ul class="issuelist">{"".join(rows)}</ul>'
+            '<p class="meta">Tap one for the evidence: when it started, the trips behind it, '
+            'the conditions, and before/after any service log entry.</p></section>')
+
+
+def _bars(rows):
+    """[(label, count)] as labelled horizontal bars sharing one scale."""
+    top = max((n for _, n in rows), default=0)
+    if not top:
+        return ""
+    out = []
+    for label, n in rows:
+        w = 100 * n / top
+        out.append(f'<div class="brow"><span class="blabel">{escape(label)}</span>'
+                   f'<svg class="bar" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">'
+                   f'<rect x="0" y="0" width="{max(w, 1):.1f}" height="8" rx="2"/></svg>'
+                   f'<span class="bnum">{n}</span></div>')
+    return "".join(out)
+
+
+# Misfire conditions: each dimension is a list of (label, test on one event).
+def _num_in(key, lo=None, hi=None):
+    return lambda e: e.get(key) is not None and (lo is None or e[key] >= lo) and (hi is None or e[key] < hi)
+
+
+# Misfire conditions: (dimension, [(bar label, phrase for the summary, test on one event)]).
+MISFIRE_DIMENSIONS = (
+    ("Engine", (("cold (under 80 °C)", "with the engine cold", _num_in("coolant_c", hi=80)),
+                ("warm", "with the engine warm", _num_in("coolant_c", lo=80)))),
+    ("Driving", (("idle", "at idle", lambda e: e.get("state") == "idle"),
+                 ("steady", "at a steady speed", lambda e: e.get("state") == "steady"),
+                 ("accelerating", "while accelerating", lambda e: e.get("state") == "accelerating"),
+                 ("slowing down", "while slowing down", lambda e: e.get("state") == "decelerating"))),
+    ("RPM", (("under 1,000", "under 1,000 rpm", _num_in("rpm", hi=1000)),
+             ("1,000-2,000", "at 1,000-2,000 rpm", _num_in("rpm", 1000, 2000)),
+             ("2,000 and up", "at 2,000 rpm or more", _num_in("rpm", lo=2000)))),
+    ("Engine load", (("light (under 30%)", "at light load", _num_in("load_pct", hi=30)),
+                     ("medium (30-60%)", "at medium load", _num_in("load_pct", 30, 60)),
+                     ("heavy (60% and up)", "at heavy load", _num_in("load_pct", lo=60)))),
+    ("Since engine start", (("first 2 min", "in the first 2 minutes", lambda e: e["t_s"] < 120),
+                            ("2-15 min", "2-15 minutes after starting", lambda e: 120 <= e["t_s"] < 900),
+                            ("after 15 min", "after 15 minutes", lambda e: e["t_s"] >= 900))),
+)
+
+
+def misfire_breakdown(events):
+    """{dimension: [(label, misfires)]} weighted by each event's count, plus a
+    one-line summary of the clear majorities (at least 60% in one bucket)."""
+    total = sum(int(e["n"]) for e in events)
+    table, said = {}, []
+    for dim, buckets in MISFIRE_DIMENSIONS:
+        counts = [(label, phrase, sum(int(e["n"]) for e in events if test(e))) for label, phrase, test in buckets]
+        table[dim] = [(label, n) for label, _, n in counts]
+        _, phrase, n = max(counts, key=lambda c: c[2])
+        if total and n / total >= 0.6:
+            said.append(f"{n} {phrase}")
+    return table, total, said
+
+
+def _events_for(trips, cyl, start, end):
+    out = []
+    for t in trips:
+        when = _parse(t["start"])
+        if start <= when <= end:
+            out += [e for e in (t.get("misfires") or {}).get("events", []) if int(e.get("cyl", 0)) == cyl]
+    return out
+
+
+def _misfire_conditions_card(trips, cyl, span):
+    events = _events_for(trips, cyl, *span)
+    head = '<section class="card"><h2>When it happens</h2>'
+    if not events:
+        return (head + '<p class="empty">No per-misfire details for these trips yet. They are recorded for '
+                'trips ingested since the issue view was added; run reprocess to fill in older ones.</p></section>')
+    table, total, said = misfire_breakdown(events)
+    says = (f"Of {total} cylinder {cyl} misfire{'s' if total != 1 else ''}: {', '.join(said)}."
+            if said else f"{total} cylinder {cyl} misfires, with no clear pattern yet.")
+    blocks = "".join(f'<div class="dim"><p class="meta">{dim}</p>{_bars([r for r in rows if r[1]] or rows)}</div>'
+                     for dim, rows in table.items() if any(n for _, n in rows))
+    return (head + f'<p class="says">{escape(says)}</p><div class="dims">{blocks}</div>'
+            '<p class="meta">Conditions are read within a few seconds of each misfire. How to read it: '
+            'ignition faults (coil, plug) tend to show under load and when accelerating; misfires mostly '
+            'at idle or light load point more toward fuelling or an air leak. Misfires counted before a '
+            'recording started are placed at its first reading.</p></section>')
+
+
+def _cyl_counts(trip):
+    return [int(c) for c in (trip.get("misfires") or {}).get("emission_cyl", [])]
+
+
+def _note_day(note):
+    return datetime.fromisoformat(note["date"]).replace(tzinfo=timezone.utc)
+
+
+def _before_after_card(notes, span, now, misfire_cyl=None, trips=(), points=(), band=None, unit="", param=""):
+    """Each service log note from the issue's start on: the last BEFORE_TRIPS trips
+    before it vs every trip after it. Trips on the note's own day are left out
+    (the note has no time of day)."""
+    marks = {n["id"]: num for n, (_, num, _) in zip(sorted(notes, key=lambda n: (n["date"], n["id"])),
+                                                      note_marks(notes))}
+    start = span[0].replace(hour=0, minute=0, second=0, microsecond=0)
+    picked = [n for n in sorted(notes, key=lambda n: n["date"]) if _note_day(n) >= start]
+    head = '<section class="card"><h2>Before and after</h2>'
+    if not picked:
+        return (head + '<p class="empty">Nothing in the service log since this started. Log a repair or a '
+                'test (for example "swapped coils 1 and 2") and this compares the trips before and after it.'
+                '</p></section>')
+    rows = []
+    for n in picked:
+        day = _note_day(n)
+        before_t, after_t = (lambda w: w < day), (lambda w: w >= day + timedelta(days=1))
+        if misfire_cyl:
+            logged = [t for t in trips if (t.get("misfires") or {}).get("emission_cyl")]
+            before = sorted((t for t in logged if before_t(_parse(t["start"]))),
+                            key=lambda t: t["start"])[-BEFORE_TRIPS:]
+            after = [t for t in logged if after_t(_parse(t["start"]))]
+
+            def share(ts):
+                hit = sum(_cyl_counts(t)[misfire_cyl - 1] > 0 for t in ts if len(_cyl_counts(t)) >= misfire_cyl)
+                return f"cylinder {misfire_cyl} misfired on {hit} of {len(ts)}"
+            text = f"Last {len(before)} trips before: {share(before)}." if before else "No trips before it."
+            if after:
+                cyl = [sum(c) for c in zip(*(_cyl_counts(t) for t in after))]
+                text += f" After ({len(after)} trips): {share(after)}; misfires by cylinder " + " · ".join(
+                    f"{i + 1}: {c}" for i, c in enumerate(cyl)) + "."
+            else:
+                text += " No trips after it yet."
+        else:
+            before = [v for w, v in points if before_t(w)][-BEFORE_TRIPS:]
+            after = [v for w, v in points if after_t(w)]
+            text = (f"Last {len(before)} trips before: median {_fmt_for(param, median(before))} {unit}."
+                    if before else "No trips before it.")
+            if after:
+                m = median(after)
+                where = ""
+                if band:
+                    where = " (within normal)" if band[0] <= m <= band[1] else " (still outside normal)"
+                text += f" After ({len(after)} trips): median {_fmt_for(param, m)} {unit}{where}."
+            else:
+                text += " No trips after it yet."
+        rows.append(f'<li><span class="marknum">{marks[n["id"]]}</span> <span><b>{day:%b %d}: '
+                    f'{escape(n["text"])}</b><br>{escape(text)}</span></li>')
+    return (head + f'<ul class="notes ba">{"".join(rows)}</ul>'
+            '<p class="meta">Trips on the day of a note are left out, since the note has no time of day.</p></section>')
+
+
+def _other_windows_card(metric, base_by_metric, units):
+    """The same sensor in its other driving conditions: where the change shows up."""
+    sibs = [m for m in bl.MONITORED if m.param == metric.param]
+    if len(sibs) < 2:
+        return ""
+    unit = units.get(metric.param, "")
+    rows = []
+    for m in sibs:
+        b = base_by_metric.get(m.name) or {}
+        latest = (b.get("latest") or {}).get("value")
+        recent = b.get("recent_median")
+        bb = b.get("baseline") or {}
+        normal = (f"{_fmt(float(bb['median']))} ± {_fmt(float(bb['threshold']))}" if bb else "learning")
+        status = {"flagged": "⚠ flagged", "ok": "✓ ok"}.get(b.get("status"), "…")
+        cell = lambda v: f"{_fmt_for(m.param, float(v))}" if v is not None else "–"
+        here = ' class="here"' if m.name == metric.name else ""
+        rows.append(f'<tr{here}>'
+                    f'<td>{WINDOW_NAMES.get(m.window, m.window)}</td><td>{cell(recent)}</td>'
+                    f'<td>{cell(latest)}</td><td>{normal}</td><td>{status}</td></tr>')
+    return ('<section class="card"><h2>Same sensor, other conditions</h2>'
+            f'<table><tr><th>Where</th><th>Last 3</th><th>Latest</th><th>Normal ({escape(unit)})</th><th></th></tr>'
+            f'{"".join(rows)}</table><p class="meta">Last 3 = median of the last 3 trips. A change in one '
+            'condition only narrows the cause (fuel trim rising at idle but not cruise points to a vacuum '
+            'leak, for example).</p></section>')
+
+
+def _explanation_card(report, metric):
+    r = (report or {}).get("report") or {}
+    f = next((f for f in r.get("findings", []) if f.get("metric") == metric), None)
+    if not f:
+        return ""
+    causes = "".join(f"<li>{escape(c)}</li>" for c in f.get("likely_causes", []))
+    note = "" if report.get("written_by") != "rules" else " (rule text only, no summary that night)"
+    return (f'<section class="card"><div class="head"><h2>Explanation</h2>'
+            f'<span class="meta">{escape(report.get("day", ""))} report{note}</span></div>'
+            f'<p>{escape(f.get("explanation", ""))}</p>'
+            f'{"<p class=meta>Likely causes, most likely first</p><ol>" + causes + "</ol>" if causes else ""}'
+            f'<p><i>Next check:</i> {escape(f.get("next_check", ""))}</p></section>')
+
+
+def _chart_start(t0, points):
+    """Don't spend half the chart on days before the data starts."""
+    return max(t0, points[0][0] - timedelta(days=1)) if points else t0
+
+
+def _html(title, body):
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">'
+            f'<title>{escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>')
+
+
+def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, now, notes=(),
+                     back="?"):
+    """One issue's evidence page. issue = an ISSUE item (baseline.update_issues)."""
+    version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
+    committed = [t for t in trips if int(t.get("summary_version", 1)) == version]
+    base_by_metric = {f'{b["param"]}@{b["window"]}': b for b in base_items if "param" in b}
+    units = _units(summaries)
+    metric = METRICS.get(issue["metric"])
+    title = issue_title(issue)
+    since = _parse(issue["since"])
+    end = _parse(issue["closed"]) if issue.get("closed") else now
+    span = (since, end)
+    t0, t1 = since - timedelta(days=ISSUE_CONTEXT_DAYS), now
+    marks = note_marks(notes)
+    chip, when = _issue_status(issue)
+    base = base_by_metric.get(issue["metric"]) or {}
+    current = base if base.get("status") == "flagged" else {"status": "flagged", "flags": issue.get("flags", [])}
+
+    if metric is None:  # monitored once, not any more
+        body = (f'<p class="says">This metric is no longer monitored.</p>')
+        return _html(f"{title} · DriveWise", f'<p><a href="{escape(back)}">← Back</a></p><h1>{escape(title)}</h1>{body}')
+
+    if metric is MISFIRES:
+        cyl = (issue_cylinders(issue) or [1])[0]
+        logged = sorted((t for t in committed if _cyl_counts(t)), key=lambda t: t["start"])
+        points = [(_parse(t["start"]), float(_cyl_counts(t)[cyl - 1])) for t in logged
+                  if len(_cyl_counts(t)) >= cyl and _parse(t["start"]) >= t0]
+        unit, band = "misfires", None
+        t0 = _chart_start(t0, points)
+        says = describe(MISFIRES, points, current, "", None, None)
+        chart = svg_chart(points, t0, t1, unit=unit, label=title, marks=marks, period=span)
+        ev_rows = "".join(
+            f'<tr><td>{_parse(t["start"]):%b %d %H:%M}</td>'
+            f'<td>{" · ".join(str(c) for c in _cyl_counts(t))}</td>'
+            f'<td>{len([e for e in (t.get("misfires") or {}).get("events", []) if int(e.get("cyl", 0)) == cyl and e.get("coolant_c") is not None and e["coolant_c"] < 80])}</td></tr>'
+            for t in reversed(logged) if _parse(t["start"]) >= since)
+        evidence = ('<section class="card"><h2>Trips since it started</h2>'
+                    f'<table><tr><th>Trip (UTC)</th><th>By cylinder 1 · 2 · 3 · 4</th><th>Cold*</th></tr>{ev_rows}</table>'
+                    f'<p class="meta">*Cylinder {cyl} misfire events with the engine under 80 °C.</p></section>')
+        conditions = _misfire_conditions_card(committed, cyl, span)
+        before_after = _before_after_card(notes, span, now, misfire_cyl=cyl, trips=committed)
+    else:
+        unit = units.get(metric.param, "")
+        points = [(_parse(t), v) for t, v in bl.trip_points(trips, summaries, metric, version)]
+        b = base.get("baseline")
+        band = None
+        if b:
+            c, thr = float(b["median"]), float(b["threshold"])
+            band = (c - thr, c + thr, c)
+        says = describe(metric, points, current, unit, band, None)
+        shown = [(t, v) for t, v in points if t >= t0]
+        t0 = _chart_start(t0, shown)
+        chart = svg_chart(shown, t0, t1, band, (metric.low, metric.high), unit, title, marks=marks, period=span)
+        rows = []
+        for t, v in reversed([(t, v) for t, v in points if t >= since][-EVIDENCE_ROWS:]):
+            vs = f"{v - band[2]:+.{DECIMALS.get(metric.param, 1)}f}" if band else "–"
+            out = band and not (band[0] <= v <= band[1])
+            rows.append(f'<tr{" class=out" if out else ""}><td>{t:%b %d %H:%M}</td>'
+                        f'<td>{_fmt_for(metric.param, v)} {escape(unit)}</td><td>{vs}</td></tr>')
+        evidence = ('<section class="card"><h2>Trips since it started</h2>'
+                    f'<table><tr><th>Trip (UTC)</th><th>Value</th><th>vs normal</th></tr>{"".join(rows)}</table>'
+                    '<p class="meta">Red rows are outside the normal range.</p></section>')
+        conditions = _other_windows_card(metric, base_by_metric, units)
+        before_after = _before_after_card(notes, span, now, points=points, band=band, unit=unit,
+                                          param=metric.param)
+
+    summary = (f'<section class="card"><div class="head"><h2>What the rules see</h2></div>'
+               f'<p class="says">{escape(says)}</p>{chart}'
+               '<p class="meta">Shaded = the issue period. Numbered dashed lines = service log entries.</p>'
+               f'{_info_popover(metric, title, "")}</section>')
+    body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
+            f'<header><h1>{escape(title)}</h1><p class="meta">{escape(when)}</p>{chip}</header>'
+            f'{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
+            f'{evidence}<p class="meta">Every number here comes from the stored trip data and the fixed rules; '
+            'only the explanation is written by the AI. Rules: docs/decisions/0005.</p>')
+    return _html(f"{title} · DriveWise {vehicle_id}", body)
+
+
 CSS = """
 :root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--muted:#666;--grid:#e4e4e4;
 --series:#257de0;--band:#257de0;--good:#008a17;--bad:#dc3c3d;--info:#666;
@@ -729,14 +1071,25 @@ form{margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 input[type=file]{flex:1;min-width:0;font-size:14px}
 button{padding:8px 18px;border-radius:16px;border:0;background:var(--series);color:#fff;font-size:15px}
 button:disabled{opacity:.5}
+a{color:var(--series)}
+.issuespan{fill:var(--bad);opacity:.07}
+.issuelist{list-style:none;margin:6px 0;padding:0}.issuelist li{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:6px 0}
+.issuelist a{font-weight:600}
+.dims{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px 16px}
+.dim .meta{margin:8px 0 2px}
+.brow{display:grid;grid-template-columns:9.5em minmax(0,1fr) 2em;align-items:center;gap:6px;font-size:13px;margin:2px 0}
+.bar{height:8px;width:100%}.bar rect{fill:var(--series)}.bnum{text-align:right;font-weight:600}
+.ba li{align-items:flex-start}
+tr.out td{color:var(--bad)}tr.here td{font-weight:600}
 """
 
 
 def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=DEFAULT_RANGE,
-               link=lambda **kw: "?", vehicles=(), upload=None, notes=(), note_message=None):
+               link=lambda **kw: "?", vehicles=(), upload=None, notes=(), note_message=None, issues=()):
     """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key.
     upload = handler.upload_form() output to show the upload card (and the
-    service log's add/delete forms), or None. notes = [{"id", "date", "text"}]."""
+    service log's add/delete forms), or None. notes = [{"id", "date", "text"}].
+    issues = ISSUE items; open and recently closed ones get a strip linking to their pages."""
     range_key = range_key if range_key in RANGES else DEFAULT_RANGE
     days = RANGES[range_key][1]
     version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
@@ -790,6 +1143,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
         f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
         f'{overall}</header><nav>{nav}</nav>'
+        f'{_issues_strip(issues, now, lambda m: link(r=range_key, v=vehicle_id, i=m))}'
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'

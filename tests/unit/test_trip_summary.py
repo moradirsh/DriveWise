@@ -180,3 +180,28 @@ def test_expected_sensors_cover_everything_the_rules_judge():
     from lambdas.baseline import baseline as bl
     derived = {"rpm_per_kph"}  # computed from rpm + speed
     assert {m.param for m in bl.MONITORED} - derived <= set(ts.EXPECTED_PARAMS)
+
+
+def test_misfire_events_record_conditions_at_each_counter_rise():
+    from lambdas.ingest.trip_summary import misfire_events
+    rs = ([r(t, "speed_kph", v) for t, v in ((0, 0), (2, 0), (4, 0), (6, 10), (8, 20), (10, 21))]
+          + [r(t, "coolant_temp_c", c) for t, c in ((0, 30), (10, 35))]
+          + [r(t, "rpm", 900) for t in range(0, 12, 2)]
+          + _counter("misfire_emission_cyl1", 0, 2, 2, 2, 3, 3)    # +2 at 2 s (idle), +1 at 8 s
+          + _counter("misfire_emission_cyl2", 0, 0, 0, 0, 0, 0))
+    ev = misfire_events(rs)
+    assert [(e["t_s"], e["cyl"], e["n"], e["state"]) for e in ev] == [(2, 1, 2, "idle"), (8, 1, 1, "accelerating")]
+    assert ev[0]["coolant_c"] == 30 and ev[0]["rpm"] == 900 and ev[0]["load_pct"] is None
+
+
+def test_misfire_event_after_engine_restart_counts_the_new_value():
+    from lambdas.ingest.trip_summary import misfire_events
+    ev = misfire_events(_counter("misfire_emission_cyl4", 0, 3, 1))  # dropped to 1 = restart, 1 new
+    assert [(e["t_s"], e["n"]) for e in ev] == [(2, 3), (4, 1)]
+    assert ev[0]["state"] is None and ev[0]["coolant_c"] is None  # no context logged
+
+
+def test_misfire_stats_carries_events_only_when_there_were_any():
+    from lambdas.ingest.trip_summary import misfire_stats
+    assert "events" not in misfire_stats(_counter("misfire_emission_cyl1", 0, 0, 0))
+    assert len(misfire_stats(_counter("misfire_emission_cyl1", 0, 1, 1))["events"]) == 1

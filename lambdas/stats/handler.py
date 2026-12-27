@@ -2,6 +2,7 @@
 """Stats page Lambda (ADR 0008), served by a Lambda Function URL.
 
   GET <function url>/?k=<view key>[&v=<vehicle>][&r=30|90|365|all]
+  GET <function url>/?k=<view key>&v=<vehicle>&i=<metric>   one issue's evidence page
   GET <function url>/?u=<upload key>[...]   same page + "Upload drives" (ADR 0009)
                                              and the service log's add/delete forms
   POST <function url>/?u=<upload key>&v=<vehicle>   add or delete a service log note,
@@ -14,7 +15,7 @@ in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
 A wrong or missing key gets a plain 404 before any DynamoDB or S3 read, so
 guessing costs one tiny Lambda call and reveals nothing. Keys are never logged.
 
-Reads: TRIP items, GSI1 summaries and BASE# results (DynamoDB), the newest
+Reads: TRIP items, GSI1 summaries, BASE# results and ISSUE# records (DynamoDB), the newest
 report JSON under reports/vehicle_id=<id>/ (S3).
 Service log: the only thing the Lambda writes itself. One small JSON per
 note under notes/vehicle_id=<id>/ (the role can write nowhere else in S3).
@@ -218,7 +219,9 @@ def load(vehicle_id, table, s3, bucket):
         summaries += _query_all(table, IndexName="GSI1",
                                 KeyConditionExpression="GSI1PK = :g",
                                 ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
-    return trips, summaries, base, latest_report(s3, bucket, vehicle_id)
+    issues = _query_all(table, KeyConditionExpression="PK = :pk AND begins_with(SK, :p)",
+                        ExpressionAttributeValues={":pk": pk, ":p": "ISSUE#"})
+    return trips, summaries, base, issues, latest_report(s3, bucket, vehicle_id)
 
 
 def upload_form(s3, bucket, vehicle_id):
@@ -289,13 +292,26 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
                 "headers": {"Location": link(v=vehicle_id, n=result) + "#service", "Cache-Control": "no-store",
                             "Referrer-Policy": "no-referrer"}}
 
+    issue_metric = qs.get("i")
+    if issue_metric is not None and issue_metric not in st.METRICS:
+        return NOT_FOUND
+
     started = time.monotonic()
-    trips, summaries, base, report = load(vehicle_id, table, s3, bucket)
+    trips, summaries, base, issues, report = load(vehicle_id, table, s3, bucket)
     notes = load_notes(s3, bucket, vehicle_id)
+    if issue_metric is not None:
+        issue = st.pick_issue(issues, issue_metric)
+        if issue is None:
+            return NOT_FOUND
+        page = st.build_issue_page(vehicle_id, issue, trips, summaries, base, report,
+                                   now or datetime.now(timezone.utc), notes, link(r=range_key, v=vehicle_id))
+        print(json.dumps({"stats_page": vehicle_id, "issue": issue_metric,
+                          "ms": int((time.monotonic() - started) * 1000)}))
+        return _response(200, page)
     upload = upload_form(s3, bucket, vehicle_id) if can_upload else None
     page = st.build_page(vehicle_id, trips, summaries, base, report,
                          now or datetime.now(timezone.utc), range_key, link, vehicles, upload,
-                         notes, qs.get("n") if can_upload else None)
+                         notes, qs.get("n") if can_upload else None, issues)
     hdrs = headers()
     if upload:
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(upload["url"]))

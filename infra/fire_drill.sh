@@ -4,7 +4,7 @@
 #   2. run the baseline for them -> the rules must flag ltft_b1_pct@warm_cruise
 #   3. the baseline's event triggers the report on its own (same path as the nightly run)
 #      -> a report must land in S3 and the email must go out (check your inbox)
-#   4. the stats page must show the flag
+#   4. the stats page must show the flag and an open issue, and the issue page must load
 # Uses vehicle_id=firedrill, so real data is never touched. One Claude call (a few cents).
 # Run in CloudShell from infra/.
 # Usage: ./fire_drill.sh          run the drill, then delete the fake vehicle
@@ -110,10 +110,13 @@ if [ -z "$SKEY" ]; then
   echo "    skipped: no stats key yet (./stats_url.sh creates it)"
 else
   PAGE=$(curl -s "${STATS_URL%/}/?k=$SKEY&v=$VEHICLE&r=30")
+  ISSUE=$(curl -s "${STATS_URL%/}/?k=$SKEY&v=$VEHICLE&r=30&i=ltft_b1_pct%40warm_cruise")
   unset SKEY
   echo "$PAGE" | grep -qE "Flagged: [a-z ,]*shift" || fail "the stats page does not show the flag"
   echo "$PAGE" | grep -q 'class="dot out"' || fail "the stats page has no red (outside normal) dots"
-  echo "    page shows the flag and red dots"
+  echo "$PAGE" | grep -q 'id="issues"' || fail "the stats page has no Issues list"
+  echo "$ISSUE" | grep -q "<h1>Long-term fuel trim, cruise</h1>" || fail "the issue page did not load"
+  echo "    page shows the flag, red dots and the open issue; the issue page loads"
 fi
 
 echo "PASS: fault -> rules -> report -> email -> page all work"

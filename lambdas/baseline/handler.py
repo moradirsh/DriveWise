@@ -13,7 +13,10 @@ Per vehicle:
   3. Query GSI1 once per monitored parameter for its SUM items (ADR 0003, pattern 3).
   4. Run baseline.evaluate_vehicle() and write one item per metric:
      PK = VEH#<id>, SK = BASE#<param>#<window>. Each run overwrites the last.
-  5. Send a "BaselineCompleted" event to EventBridge; the report Lambda
+  5. Open, update or close issues (baseline.update_issues) and write each
+     changed one: SK = ISSUE#<metric>#<opened>. Closed issues are kept, so
+     the stats page can show what was fixed and when.
+  6. Send a "BaselineCompleted" event to EventBridge; the report Lambda
      listens for it and decides whether a report is worth sending (ADR 0006).
 """
 import json
@@ -92,12 +95,24 @@ def run_vehicle(vehicle_id, table, now=None):
                 "computed_at": computed_at,
             }))
 
+    issues = _query_all(table, KeyConditionExpression="PK = :pk AND begins_with(SK, :p)",
+                        ExpressionAttributeValues={":pk": pk, ":p": "ISSUE#"})
+    open_issues = {i["metric"]: i for i in sorted(issues, key=lambda i: i["opened"])
+                   if i.get("status") == "open"}
+    changed = bl.update_issues(results, open_issues, computed_at)
+    with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
+        for i in changed:
+            item = {k: v for k, v in i.items() if k not in ("PK", "SK") and v is not None}
+            bw.put_item(Item=to_ddb({"PK": pk, "SK": f"ISSUE#{i['metric']}#{i['opened']}", **item}))
+
     return {
         "vehicle": vehicle_id, "trips": len(trips), "summary_version": version,
         "trips_skipped_old_version": sum(n for v, n in versions.items() if v != version),
         "status": dict(Counter(r["status"] for r in results)),
         "flagged": [{"metric": r["metric"], "flags": [f["type"] for f in r["flags"]]}
                     for r in results if r["flags"]],
+        "issues_open": sorted(i["metric"] for i in changed if i["status"] == "open"),
+        "issues_closed": sorted(i["metric"] for i in changed if i["status"] == "closed"),
     }
 
 

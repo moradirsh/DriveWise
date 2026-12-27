@@ -89,6 +89,16 @@ while it sits idle.
      "oil change"). Each note is a numbered dashed line on every chart, so a jump in a
      chart comes with its explanation. Notes are small JSON files under `notes/`, the
      only place the page's role can write.
+   - Issues ([ADR 0010](docs/decisions/0010-issues-and-the-issue-page.md)): the nightly
+     run gives flags a memory. An issue opens the first night a metric is flagged and
+     closes after 3 ok nights, so one good trip doesn't hide a problem. Each open issue
+     gets its own page with the evidence in one place: the chart with the issue period
+     shaded, the trips behind it, the same sensor in other driving conditions, a
+     before/after comparison around any service log entry, and the report's
+     explanation. For misfires, ingest records what the engine was doing at each one
+     (cold or warm, idle or under load, RPM, minutes since start). That's the part that
+     tells a coil from a plug from an air leak, and the before/after shows whether a
+     repair actually worked.
    - Recording quality: each trip records how well it was logged (read interval,
      pauses, missing sensors). Measuring my 35 drives showed the long gaps were
      engine-off stops with good data on both sides, so nothing is thrown out; the page
@@ -124,8 +134,8 @@ while it sits idle.
   A fake car gets 8 drives with fuel trim drifting from 2% to 9%. The script checks
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
-  red dots. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 156 unit tests (parsers, summaries, ingest, baseline, report with a
+  red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
+- **Tests:** 174 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

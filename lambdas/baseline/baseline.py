@@ -38,6 +38,14 @@ stored on TRIP items:
   repeat_cylinder  the same cylinder misfired on at least MISFIRE_MIN_TRIPS of
                    the last MISFIRE_RECENT trips (the worn plug / coil pattern)
 
+Every flag carries "since": the start of the earliest trip behind it, so an
+issue can say how long the evidence goes back, not just when it was noticed.
+
+Issues (update_issues) give flags a memory across nightly runs: an issue opens
+the first night a metric is flagged and closes once the metric has been ok on
+runs CLOSE_AFTER_DAYS calendar days apart (3 nightly runs), so one good trip
+doesn't close it.
+
 Why both shift and trend: the reference window moves (REFERENCE_MAX trips), so
 it slowly absorbs a very gradual drift and the shift check stops seeing it.
 The trend check looks at the slope over months and catches exactly that case.
@@ -191,7 +199,7 @@ def evaluate(metric, points):
     if (metric.low is not None and latest < metric.low) or \
        (metric.high is not None and latest > metric.high):
         flags.append({"type": "out_of_range", "value": latest,
-                      "limits": [metric.low, metric.high]})
+                      "limits": [metric.low, metric.high], "since": latest_iso})
 
     if not metric.drift:
         out["status"] = "flagged" if flags else "ok"
@@ -209,16 +217,17 @@ def evaluate(metric, points):
 
         if _is_bad(metric, latest - base, threshold):
             flags.append({"type": "unusual_trip", "value": latest, "baseline": base,
-                          "delta": latest - base, "threshold": threshold})
+                          "delta": latest - base, "threshold": threshold, "since": latest_iso})
         recent_median = median(recent)
         out["recent_median"] = recent_median
         if _is_bad(metric, recent_median - base, threshold):
             flags.append({"type": "shift", "value": recent_median, "baseline": base,
                           "delta": recent_median - base, "threshold": threshold,
-                          "trips": RECENT_TRIPS})
+                          "trips": RECENT_TRIPS, "since": points[-RECENT_TRIPS:][0][0]})
 
     t_latest = _days(latest_iso)
-    window = [(_days(t), v) for t, v in points if t_latest - _days(t) <= TREND_DAYS]
+    in_window = [(t, v) for t, v in points if t_latest - _days(t) <= TREND_DAYS]
+    window = [(_days(t), v) for t, v in in_window]
     span = window[-1][0] - window[0][0]
     if len(window) >= TREND_MIN_TRIPS and span >= TREND_MIN_SPAN_DAYS:
         slope = theil_sen_slope([x for x, _ in window], [y for _, y in window])  # per day
@@ -230,7 +239,7 @@ def evaluate(metric, points):
         if _is_bad(metric, moved, metric.floor):
             flags.append({"type": "trend", "change_per_30d": slope * TREND_HORIZON_DAYS,
                           "change_over_span": moved, "floor": metric.floor,
-                          "n_trips": len(window), "span_days": span})
+                          "n_trips": len(window), "span_days": span, "since": in_window[0][0]})
 
     if flags:
         out["status"] = "flagged"
@@ -259,8 +268,9 @@ def evaluate_misfires(trips, version):
         counts = [c[i] if i < len(c) else 0 for c in per_cyl]
         trips_with = sum(n > 0 for n in counts)
         if trips_with >= MISFIRE_MIN_TRIPS:
+            first = next(t["start"] for t, n in zip(recent, counts) if n > 0)
             out["flags"].append({"type": "repeat_cylinder", "cylinder": i + 1, "value": trips_with,
-                                 "trips_checked": len(recent), "misfires": sum(counts)})
+                                 "trips_checked": len(recent), "misfires": sum(counts), "since": first})
     if out["flags"]:
         out["status"] = "flagged"
     elif len(logged) < MISFIRE_MIN_TRIPS:
@@ -275,3 +285,55 @@ def evaluate_vehicle(trips, summaries, version, metrics=MONITORED):
     trips/summaries are raw DynamoDB items."""
     return ([evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]
             + [evaluate_misfires(trips, version)])
+
+
+# Issues: one record per stretch of time a metric stays flagged.
+CLOSE_AFTER_DAYS = 2  # ok on the first night, still ok two nights later = closed
+
+
+def _date(iso):
+    return iso[:10]
+
+
+def _day_gap(a_iso, b_iso):
+    return (datetime.fromisoformat(_date(b_iso)) - datetime.fromisoformat(_date(a_iso))).days
+
+
+def update_issues(results, open_issues, now_iso):
+    """Open, update and close issues from tonight's results. Pure.
+
+    results = evaluate_vehicle() output. open_issues = {metric: issue} for the
+    issues currently open. Returns the issues that changed (new or updated),
+    each a dict with:
+      metric, param, window, status ("open" | "closed"), opened (first night
+      flagged), since (earliest trip behind any of its flags), last_flagged,
+      flag_types (every flag type seen while open), flags (latest flags),
+      ok_since (first ok night after the last flag), closed.
+    Nights with too little data neither extend nor close an issue."""
+    changed = []
+    by_metric = {r["metric"]: r for r in results}
+    for r in results:
+        issue = open_issues.get(r["metric"])
+        if r["status"] == "flagged":
+            since = min((f["since"] for f in r["flags"] if f.get("since")), default=now_iso)
+            if issue is None:
+                issue = {"metric": r["metric"], "param": r["param"], "window": r["window"],
+                         "status": "open", "opened": now_iso, "since": since, "flag_types": []}
+            else:
+                issue = {k: v for k, v in issue.items() if k != "ok_since"}
+                since = min(since, issue.get("since") or since)
+            issue.update({"since": since, "last_flagged": now_iso, "flags": r["flags"],
+                          "flag_types": sorted(set(issue.get("flag_types", []))
+                                               | {f["type"] for f in r["flags"]})})
+            changed.append(issue)
+        elif issue is not None and r["status"] == "ok":
+            issue = dict(issue)
+            if not issue.get("ok_since"):
+                issue["ok_since"] = now_iso
+            elif _day_gap(issue["ok_since"], now_iso) >= CLOSE_AFTER_DAYS:
+                issue.update({"status": "closed", "closed": now_iso})
+            changed.append(issue)
+    for metric, issue in open_issues.items():
+        if metric not in by_metric:  # metric no longer monitored: nothing will ever close it
+            changed.append({**issue, "status": "closed", "closed": now_iso})
+    return changed

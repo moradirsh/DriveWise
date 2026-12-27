@@ -165,3 +165,16 @@ def test_announces_one_event_per_vehicle_with_trips():
     e = ev.entries[0]
     assert e["Source"] == "drivewise.baseline" and e["DetailType"] == "BaselineCompleted"
     assert json.loads(e["Detail"])["vehicle"] == "car"
+
+
+def test_flagged_metric_opens_an_issue_and_it_persists():
+    table = FakeTable(trip_items("car", 8, ltft=2.0) + trip_items("car", 3, ltft=12.0, first=8))
+    out = run(table, ["car"])["vehicles"][0]
+    assert "ltft_b1_pct@warm_cruise" in out["issues_open"]
+    issues = [i for (_, sk), i in table.items.items() if sk.startswith("ISSUE#")]
+    assert {i["metric"] for i in issues} >= {"ltft_b1_pct@warm_cruise"}
+    first = next(i for i in issues if i["metric"] == "ltft_b1_pct@warm_cruise")
+    assert first["status"] == "open" and first["since"] <= first["opened"]
+    run(table, ["car"])  # second run updates the same issue, no duplicate
+    again = [i for (_, sk), i in table.items.items() if sk.startswith("ISSUE#ltft_b1_pct@warm_cruise")]
+    assert len(again) == 1

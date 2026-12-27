@@ -25,6 +25,7 @@ secondary index (GSI1).
 | Trip | `VEH#<id>` | `TRIP#<start_iso>#<trip_id>` | - | - |
 | Summary | `VEH#<id>` | `SUM#<trip_id>#<param>` | `VEH#<id>#PARAM#<param>` | `<start_iso>` |
 | Baseline | `VEH#<id>` | `BASE#<param>#<window>` | - | - |
+| Issue | `VEH#<id>` | `ISSUE#<param>@<window>#<opened_iso>` | - | - |
 
 - `start_iso` is the trip's first reading in UTC (`2026-11-07T22:53:58Z`).
   ISO 8601 sorts correctly as a plain string.
@@ -40,6 +41,8 @@ How each access pattern is served:
 4. `GetItem PK=VEH#<id>, SK=BASE#<param>#<window>`, or all of a vehicle's
    baselines with `SK begins_with "BASE#"`.
 5. `GetItem` on the trip key, plus a conditional put (see Idempotency below).
+6. All of a vehicle's issues, open and closed: `SK begins_with "ISSUE#"` (added
+   by ADR 0010; a handful per year, so no index needed).
 
 ### Why a single table
 Every pattern is scoped to one vehicle, so everything for a car lives in one

@@ -584,3 +584,86 @@ def test_flagged_misfires_say_which_cylinder():
     body = call(table=FakeTable(its, page_size=100), r="all")["body"]
     assert "⚠ Flagged: repeat cylinder" in body
     assert "Cylinder 1 misfired on 3 of the last 3 trips. 7 misfires over 3 trips" in body
+
+
+# --- issues ---
+
+def _issue(metric="coolant_temp_c@warm_cruise", status="open", since="2026-11-29T18:00:00Z",
+           opened="2026-12-01T11:00:00Z", closed=None, flags=None):
+    param, window = metric.split("@")
+    i = {"PK": "VEH#mazda6", "SK": f"ISSUE#{metric}#{opened}", "metric": metric, "param": param,
+         "window": window, "status": status, "since": since, "opened": opened,
+         "last_flagged": opened, "flag_types": ["shift"],
+         "flags": flags if flags is not None else [{"type": "shift", "delta": Decimal("4"), "since": since}]}
+    if closed:
+        i["closed"] = closed
+    return i
+
+
+def test_main_page_lists_open_and_recently_closed_issues_only():
+    its = items() + [_issue(),
+                     _issue("ltft_b1_pct@warm_cruise", "closed", closed="2026-12-03T11:00:00Z"),
+                     _issue("ctrl_module_v@all", "closed", opened="2026-09-01T11:00:00Z",
+                            closed="2026-09-05T11:00:00Z")]  # closed > 30 days ago
+    body = call(table=FakeTable(its, page_size=100))["body"]
+    assert 'id="issues"' in body
+    assert "Coolant temperature, cruise</a>" in body and "Long-term fuel trim, cruise</a>" in body
+    assert "Charging voltage</a>" not in body
+    assert body.index("Coolant temperature, cruise</a>") < body.index("Long-term fuel trim, cruise</a>")
+    assert f"k={KEY}" in body and "i=coolant_temp_c%40warm_cruise" in body
+
+
+def test_no_issues_no_strip():
+    assert 'id="issues"' not in call()["body"]
+
+
+def test_issue_page_gathers_the_evidence():
+    notes_s3 = FakeS3(reports={REPORT_KEY: REPORT})
+    resp = call(table=FakeTable(items() + [_issue()], page_size=100), s3=notes_s3,
+                i="coolant_temp_c@warm_cruise")
+    body = resp["body"]
+    assert resp["statusCode"] == 200 and "<script" not in body
+    assert "<h1>Coolant temperature, cruise</h1>" in body and "Open" in body
+    assert "evidence since Nov 29" in body and "Flagged: shift." in body  # tonight's BASE result wins
+    assert 'class="issuespan"' in body
+    assert "Trips since it started" in body
+    assert "Check the thermostat" in body and "&lt;script&gt;" in body  # report text, escaped
+    assert "Nothing in the service log since this started" in body
+    assert f"k={KEY}" in body  # back link keeps the key
+
+
+def test_issue_page_unknown_metric_or_no_issue_is_404():
+    assert call(i="nope@x")["statusCode"] == 404
+    assert call(i="ltft_b1_pct@warm_cruise")["statusCode"] == 404  # monitored, but no issue
+
+
+def test_misfire_issue_page_shows_conditions_and_before_after():
+    its = _with_misfires([(0, [0, 0, 0, 0], 0), (2, [2, 0, 0, 0], 0), (1, [1, 0, 0, 0], 0),
+                          (3, [3, 0, 0, 0], 0), (0, [0, 0, 0, 0], 0)])
+    trips = sorted((i for i in its if i["SK"].startswith("TRIP#")), key=lambda t: t["start"])
+    trips[1]["misfires"]["events"] = [
+        {"t_s": 30, "cyl": 1, "n": 2, "coolant_c": Decimal(40), "rpm": Decimal(800), "speed_kph": 0,
+         "load_pct": Decimal(20), "state": "idle"}]
+    trips[3]["misfires"]["events"] = [
+        {"t_s": 1200, "cyl": 1, "n": 1, "coolant_c": Decimal(90), "rpm": Decimal(1500), "speed_kph": 50,
+         "load_pct": Decimal(25), "state": "steady"}]
+    flags = [{"type": "repeat_cylinder", "cylinder": 1, "value": 3, "trips_checked": 5, "misfires": 6}]
+    issue = _issue("misfires@trip", since=trips[1]["start"], flags=flags)
+    note_day = (st._parse(trips[2]["start"]) + timedelta(days=1)).strftime("%Y-%m-%d")
+    notes = [{"id": f"{note_day}_abcdef12", "date": note_day, "text": "Swapped coils 1 and 2"}]
+    page = st.build_issue_page("mazda6", issue, trips, [], [], None, NOW, notes, "?back")
+    assert "<h1>Cylinder 1 misfires</h1>" in page
+    assert "Of 3 cylinder 1 misfires: 2 with the engine cold, 2 at idle," in page and "3 at light load" in page
+    assert "Swapped coils 1 and 2" in page
+    assert "Last 3 trips before: cylinder 1 misfired on 2 of 3." in page
+    assert "After (2 trips): cylinder 1 misfired on 1 of 2; misfires by cylinder 1: 3 · 2: 0" in page
+
+
+def test_misfire_breakdown_needs_a_clear_majority_to_say_it():
+    ev = [{"t_s": 10, "cyl": 1, "n": 1, "coolant_c": 40, "rpm": 800, "load_pct": 20, "state": "idle"},
+          {"t_s": 2000, "cyl": 1, "n": 1, "coolant_c": 90, "rpm": 2500, "load_pct": 70, "state": "accelerating"}]
+    table, total, said = st.misfire_breakdown(ev)
+    assert total == 2 and said == []  # 50/50 everywhere: nothing claimed
+    assert dict(table["Engine"]) == {"cold (under 80 °C)": 1, "warm": 1}
+    _, _, said = st.misfire_breakdown(ev + [dict(ev[0], t_s=20)])
+    assert "2 with the engine cold" in said and "2 at idle" in said

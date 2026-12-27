@@ -161,8 +161,77 @@ def test_repeat_cylinder_needs_3_of_the_last_5_trips():
     r = b.evaluate_misfires(_mtrips(0, 0, 4, 0, 5, 1, 2), version=4)  # last 5: 4,0,5,1,2
     assert r["status"] == "flagged"
     assert r["flags"] == [{"type": "repeat_cylinder", "cylinder": 1, "value": 4, "trips_checked": 5,
-                           "misfires": 12}]
+                           "misfires": 12, "since": _iso(2)}]  # first of the last 5 with a cyl 1 misfire
     assert b.evaluate_misfires(_mtrips(3, 0, 0, 2, 0, 0, 1), version=4)["status"] == "ok"  # 2 of last 5
     assert b.evaluate_misfires(_mtrips(1, 1), version=4)["status"] == "insufficient_data"
     assert b.evaluate_misfires(_mtrips(1, 1, 1), version=3)["status"] == "no_data"  # other summary version
     assert b.evaluate_misfires([{"trip_id": "x", "start": _iso(0), "summary_version": 4}], 4)["status"] == "no_data"
+
+
+# Flag "since" and issues (update_issues).
+
+def test_shift_since_is_first_recent_trip():
+    p = pts(noisy(20) + [11.0, 11.0, 11.0])
+    shift = next(f for f in b.evaluate(LTFT, p)["flags"] if f["type"] == "shift")
+    assert shift["since"] == p[-3][0]
+
+
+def _res(status, flags=(), metric="ltft_b1_pct@warm_cruise"):
+    param, window = metric.split("@")
+    return {"metric": metric, "param": param, "window": window, "status": status, "flags": list(flags)}
+
+
+SHIFT = {"type": "shift", "since": "2026-12-14T08:00:00Z"}
+
+
+def test_issue_opens_on_first_flag():
+    [i] = b.update_issues([_res("flagged", [SHIFT]), _res("ok", metric="ctrl_module_v@all")], {},
+                          "2026-12-20T11:00:00Z")
+    assert i["status"] == "open" and i["opened"] == i["last_flagged"] == "2026-12-20T11:00:00Z"
+    assert i["since"] == "2026-12-14T08:00:00Z" and i["flag_types"] == ["shift"]
+
+
+def test_issue_keeps_earliest_since_and_collects_flag_types():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    later = {"type": "unusual_trip", "since": "2026-12-21T08:00:00Z"}
+    [j] = b.update_issues([_res("flagged", [later])], {i["metric"]: i}, "2026-12-21T11:00:00Z")
+    assert j["opened"] == "2026-12-20T11:00:00Z" and j["since"] == "2026-12-14T08:00:00Z"
+    assert j["flag_types"] == ["shift", "unusual_trip"] and j["flags"] == [later]
+
+
+def test_issue_closes_after_three_ok_nights_not_one():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    issues = {i["metric"]: i}
+    for night, want in (("2026-12-21", "open"), ("2026-12-22", "open"), ("2026-12-23", "closed")):
+        [i] = b.update_issues([_res("ok")], issues, f"{night}T11:00:00Z")
+        assert i["status"] == want, night
+        issues = {i["metric"]: i}
+    assert i["closed"] == "2026-12-23T11:00:00Z" and i["ok_since"] == "2026-12-21T11:00:00Z"
+
+
+def test_a_flag_while_closing_resets_the_ok_count():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    [i] = b.update_issues([_res("ok")], {i["metric"]: i}, "2026-12-21T11:00:00Z")
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {i["metric"]: i}, "2026-12-22T11:00:00Z")
+    assert "ok_since" not in i
+    [i] = b.update_issues([_res("ok")], {i["metric"]: i}, "2026-12-23T11:00:00Z")
+    [i] = b.update_issues([_res("ok")], {i["metric"]: i}, "2026-12-24T11:00:00Z")
+    assert i["status"] == "open"
+
+
+def test_several_runs_in_one_day_cant_close_an_issue():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    for hour in (12, 13, 14, 15):
+        [i] = b.update_issues([_res("ok")], {i["metric"]: i}, f"2026-12-21T{hour}:00:00Z")
+    assert i["status"] == "open"
+
+
+def test_no_data_nights_leave_an_issue_alone():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    assert b.update_issues([_res("insufficient_data")], {i["metric"]: i}, "2026-12-25T11:00:00Z") == []
+
+
+def test_issue_for_a_metric_no_longer_monitored_is_closed():
+    [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
+    [j] = b.update_issues([], {i["metric"]: i}, "2026-12-21T11:00:00Z")
+    assert j["status"] == "closed"
