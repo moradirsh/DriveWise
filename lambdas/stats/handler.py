@@ -2,11 +2,14 @@
 """Stats page Lambda (ADR 0008), served by a Lambda Function URL.
 
   GET <function url>/?k=<view key>[&v=<vehicle>][&r=30|90|365|all]
-  GET <function url>/?k=<view key>&v=<vehicle>&i=<metric>   one issue's evidence page
+  GET <function url>/?k=<view key>&v=<vehicle>&p=issues    every issue: open, then history
+  GET <function url>/?k=<view key>&v=<vehicle>&i=<metric>[&o=<opened>]   one issue's
+                                             evidence page (the newest, or the one opened at o)
   GET <function url>/?u=<upload key>[...]   same page + "Upload drives" (ADR 0009)
                                              and the service log's add/delete forms
-  POST <function url>/?u=<upload key>&v=<vehicle>   add or delete a service log note,
-                                             then 303 back to the page
+  POST <function url>/?u=<upload key>&v=<vehicle>   add or delete a service log note
+                                             (optionally tagged as a fix attempt for open
+                                             issues), then 303 back to the page
 
 The URL itself is public, so the page is protected by long random keys kept
 in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
@@ -159,7 +162,8 @@ def _note_keys(s3, bucket, vehicle_id):
 
 
 def load_notes(s3, bucket, vehicle_id):
-    """[{"id", "date", "text"}]. A note that can't be read or parsed is skipped."""
+    """[{"id", "date", "text", "fixes"}]. A note that can't be read or parsed is skipped.
+    fixes = the issue metrics it was tagged as a fix attempt for (often empty)."""
     notes = []
     for key in _note_keys(s3, bucket, vehicle_id):
         note_id = key.rsplit("/", 1)[-1].removesuffix(".json")
@@ -167,7 +171,9 @@ def load_notes(s3, bucket, vehicle_id):
             continue
         try:
             body = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
-            notes.append({"id": note_id, "date": str(body["date"]), "text": str(body["text"])})
+            fixes = body.get("fixes") if isinstance(body.get("fixes"), list) else []
+            notes.append({"id": note_id, "date": str(body["date"]), "text": str(body["text"]),
+                          "fixes": st.clean_fixes(str(f) for f in fixes)})
         except Exception:
             continue
     return notes
@@ -188,10 +194,11 @@ def save_note(s3, bucket, vehicle_id, form, today):
     if note is None or len(_note_keys(s3, bucket, vehicle_id)) >= MAX_NOTES:
         return "bad"
     when, text = note
+    fixes = st.clean_fixes(form.get("fixes"))
     note_id = f"{when:%Y-%m-%d}_{uuid.uuid4().hex[:8]}"
     s3.put_object(Bucket=bucket, Key=f"{NOTES_PREFIX}{vehicle_id}/{note_id}.json",
                   ContentType="application/json",
-                  Body=json.dumps({"date": f"{when:%Y-%m-%d}", "text": text,
+                  Body=json.dumps({"date": f"{when:%Y-%m-%d}", "text": text, "fixes": fixes,
                                    "added_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}))
     return "added"
 
@@ -292,20 +299,30 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
                 "headers": {"Location": link(v=vehicle_id, n=result) + "#service", "Cache-Control": "no-store",
                             "Referrer-Policy": "no-referrer"}}
 
-    issue_metric = qs.get("i")
+    issue_metric, page_name = qs.get("i"), qs.get("p")
     if issue_metric is not None and issue_metric not in st.METRICS:
+        return NOT_FOUND
+    if page_name not in (None, "issues"):
         return NOT_FOUND
 
     started = time.monotonic()
     trips, summaries, base, issues, report = load(vehicle_id, table, s3, bucket)
     notes = load_notes(s3, bucket, vehicle_id)
     if issue_metric is not None:
-        issue = st.pick_issue(issues, issue_metric)
+        issue = st.pick_issue(issues, issue_metric, qs.get("o"))
         if issue is None:
             return NOT_FOUND
         page = st.build_issue_page(vehicle_id, issue, trips, summaries, base, report,
                                    now or datetime.now(timezone.utc), notes, link(r=range_key, v=vehicle_id))
         print(json.dumps({"stats_page": vehicle_id, "issue": issue_metric,
+                          "ms": int((time.monotonic() - started) * 1000)}))
+        return _response(200, page)
+    if page_name == "issues":
+        page = st.build_issues_page(vehicle_id, issues, trips, summaries, base,
+                                    now or datetime.now(timezone.utc), notes,
+                                    lambda i: link(r=range_key, v=vehicle_id, i=i["metric"], o=i["opened"]),
+                                    link(r=range_key, v=vehicle_id))
+        print(json.dumps({"stats_page": vehicle_id, "issues": len(issues),
                           "ms": int((time.monotonic() - started) * 1000)}))
         return _response(200, page)
     upload = upload_form(s3, bucket, vehicle_id) if can_upload else None

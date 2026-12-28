@@ -4,7 +4,7 @@
 #   2. run the baseline for them -> the rules must flag ltft_b1_pct@warm_cruise
 #   3. the baseline's event triggers the report on its own (same path as the nightly run)
 #      -> a report must land in S3 and the email must go out (check your inbox)
-#   4. the stats page must show the flag and an open issue, and the issue page must load
+#   4. the stats page must show the flag and an open issue; the Issues page and the issue page must load
 # Uses vehicle_id=firedrill, so real data is never touched. One Claude call (a few cents).
 # Run in CloudShell from infra/.
 # Usage: ./fire_drill.sh          run the drill, then delete the fake vehicle
@@ -111,12 +111,14 @@ if [ -z "$SKEY" ]; then
 else
   PAGE=$(curl -s "${STATS_URL%/}/?k=$SKEY&v=$VEHICLE&r=30")
   ISSUE=$(curl -s "${STATS_URL%/}/?k=$SKEY&v=$VEHICLE&r=30&i=ltft_b1_pct%40warm_cruise")
+  ISSUES=$(curl -s "${STATS_URL%/}/?k=$SKEY&v=$VEHICLE&r=30&p=issues")
   unset SKEY
   echo "$PAGE" | grep -qE "Flagged: [a-z ,]*shift" || fail "the stats page does not show the flag"
   echo "$PAGE" | grep -q 'class="dot out"' || fail "the stats page has no red (outside normal) dots"
-  echo "$PAGE" | grep -q 'id="issues"' || fail "the stats page has no Issues list"
+  echo "$PAGE" | grep -q '1 open issue: Long-term fuel trim, cruise' || fail "the stats page has no open issue link"
+  echo "$ISSUES" | grep -q "<h1>Issues</h1>" || fail "the Issues page did not load"
   echo "$ISSUE" | grep -q "<h1>Long-term fuel trim, cruise</h1>" || fail "the issue page did not load"
-  echo "    page shows the flag, red dots and the open issue; the issue page loads"
+  echo "    page shows the flag, red dots and the open issue; the Issues and issue pages load"
 fi
 
 echo "PASS: fault -> rules -> report -> email -> page all work"

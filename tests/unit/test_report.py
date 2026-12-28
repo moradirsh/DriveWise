@@ -254,7 +254,11 @@ def _email_body(sns_calls):
 def test_email_links_to_the_stats_page(monkeypatch):
     out, sns = _send_with(monkeypatch, FakeStatsSSM())
     assert out["status"] == "sent"
-    assert "https://x.lambda-url.us-west-2.on.aws/?k=abc123&v=car" in _email_body(sns)
+    body = _email_body(sns)
+    assert "https://x.lambda-url.us-west-2.on.aws/?k=abc123&v=car" in body
+    # each finding links straight to its issue page, and there's a link to all issues
+    assert "Details: https://x.lambda-url.us-west-2.on.aws/?k=abc123&v=car&i=ltft_b1_pct%40warm_cruise" in body
+    assert "All issues and fixes: https://x.lambda-url.us-west-2.on.aws/?k=abc123&v=car&p=issues" in body
 
 
 def test_email_still_goes_out_when_the_link_fails(monkeypatch):
@@ -266,7 +270,7 @@ def test_email_still_goes_out_when_the_link_fails(monkeypatch):
 def test_no_link_when_stats_page_not_configured():
     out, _, _, sns = run(SHIFT, state=[])  # STATS_URL unset
     assert out["status"] == "sent"
-    assert "Charts for every metric" not in str(sns)
+    assert "Charts for every metric" not in str(sns) and "Details:" not in str(sns)
 
 
 def test_repeat_cylinder_is_keep_an_eye_and_explained_to_the_model():

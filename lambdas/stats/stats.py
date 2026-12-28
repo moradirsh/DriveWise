@@ -639,6 +639,11 @@ def clean_note(date_text, text, today):
     return when, text
 
 
+def clean_fixes(values):
+    """The issues a note is tagged as a fix attempt for: known metric names only."""
+    return sorted({v for v in values or () if v in METRICS})
+
+
 def note_marks(notes):
     """[(datetime, number, text)], numbered oldest first so numbers stay put across ranges."""
     ordered = sorted(notes, key=lambda n: (n["date"], n["id"]))
@@ -646,8 +651,18 @@ def note_marks(notes):
             for i, n in enumerate(ordered, start=1)]
 
 
-def _service_card(notes, now, action=None, message=None):
-    """The notes, newest first. action = the form URL (upload key only) to add or delete."""
+def _fix_tag(note, issues=()):
+    """' · fix for: Cylinder 1 misfires' for a note tagged as a fix attempt."""
+    labels = []
+    for metric in note.get("fixes") or ():
+        issue = pick_issue(issues, metric)
+        labels.append(issue_title(issue) if issue else TITLES.get(metric, metric))
+    return f' <span class="fixtag">fix for: {escape(", ".join(labels))}</span>' if labels else ""
+
+
+def _service_card(notes, now, action=None, message=None, issues=()):
+    """The notes, newest first. action = the form URL (upload key only) to add or delete.
+    With action, each open issue gets a "fix attempt" checkbox on the add form."""
     marks = {n["id"]: num for n, (_, num, _) in zip(sorted(notes, key=lambda n: (n["date"], n["id"])),
                                                       note_marks(notes))}
     rows = []
@@ -659,16 +674,21 @@ def _service_card(notes, now, action=None, message=None):
                       f'<input type="hidden" name="id" value="{escape(n["id"])}">'
                       '<button class="x" type="submit" aria-label="Delete note">✕</button></form>')
         rows.append(f'<li><span class="marknum">{marks[n["id"]]}</span> '
-                    f'{datetime.fromisoformat(n["date"]):%b %d %Y}: {escape(n["text"])}{delete}</li>')
+                    f'<span>{datetime.fromisoformat(n["date"]):%b %d %Y}: {escape(n["text"])}'
+                    f'{_fix_tag(n, issues)}</span>{delete}</li>')
     body = (f'<ul class="notes">{"".join(rows)}</ul>' if rows else
             '<p class="empty">Nothing logged yet. Oil changes, new plugs, new tyres, a new battery: '
             'logging them explains jumps in the charts.</p>')
     add = ""
     if action:
+        open_issues = [i for i in visible_issues(issues, now) if i.get("status") == "open"]
+        ticks = "".join(f'<label class="fixbox"><input type="checkbox" name="fixes" value="{escape(i["metric"])}"> '
+                        f'This is a fix attempt for: <b>{escape(issue_title(i))}</b></label>'
+                        for i in open_issues)
         add = (f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="add">'
                f'<input type="date" name="date" value="{now:%Y-%m-%d}" required>'
                f'<input class="note" name="note" maxlength="{NOTE_MAX_CHARS}" required '
-               'placeholder="e.g. New spark plugs"><button type="submit">Add</button></form>')
+               f'placeholder="e.g. New spark plugs"><button type="submit">Add</button>{ticks}</form>')
     elif not rows:
         body = '<p class="empty">Nothing logged yet (notes are added from the upload link).</p>'
     msg = f'<p class="meta" role="status">{escape(NOTE_MESSAGES[message])}</p>' if message in NOTE_MESSAGES else ""
@@ -700,10 +720,104 @@ def issue_title(issue):
     return TITLES.get(issue["metric"], issue["metric"])
 
 
-def pick_issue(issues, metric):
-    """The newest issue for a metric (open or closed), or None."""
-    mine = [i for i in issues if i.get("metric") == metric]
+def pick_issue(issues, metric, opened=None):
+    """The issue for a metric opened at `opened`, or the newest one; None if there is none."""
+    mine = [i for i in issues if i.get("metric") == metric and (opened is None or i.get("opened") == opened)]
     return max(mine, key=lambda i: i["opened"]) if mine else None
+
+
+# Fix verification. A note tagged as a fix attempt for an open issue starts it:
+# every trip after the note's day is judged clean or not by a fixed test, and the
+# fix counts as verified after VERIFY_TRIPS clean trips in a row. Stricter than
+# closing an issue on purpose: an issue closes when the rule stops firing, which
+# for misfires can still mean a misfire on 2 of 5 trips.
+VERIFY_TRIPS = 5
+
+
+def fix_notes(issue, notes):
+    """Notes tagged as a fix for this issue, dated from the day its evidence
+    started to the day it closed, oldest first."""
+    first, last = issue["since"][:10], (issue.get("closed") or "9999")[:10]
+    return sorted((n for n in notes if issue["metric"] in (n.get("fixes") or ())
+                   and first <= n["date"] <= last), key=lambda n: (n["date"], n["id"]))
+
+
+def misfire_checks(trips):
+    """[(start, clean, counts by cylinder)] oldest first: clean = no misfire on any cylinder."""
+    logged = sorted((t for t in trips if _cyl_counts(t)), key=lambda t: t["start"])
+    return [(_parse(t["start"]), not any(_cyl_counts(t)), _cyl_counts(t)) for t in logged]
+
+
+def band_checks(points, band):
+    """[(start, clean, value)] oldest first: clean = inside the normal range. None without a range."""
+    if not band:
+        return None
+    return [(t, band[0] <= v <= band[1], v) for t, v in sorted(points)]
+
+
+def _top_cylinder(checks):
+    """(cylinder, trips it misfired on) for the cylinder that misfired on the most trips, or None."""
+    hits = {}
+    for _, _, counts in checks:
+        for c, n in enumerate(counts, start=1):
+            hits[c] = hits.get(c, 0) + (n > 0)
+    best = max(hits.items(), key=lambda kv: (kv[1], -kv[0]), default=(None, 0))
+    return best if best[1] else None
+
+
+def verification(issue, notes, checks):
+    """The latest fix attempt and how it's going, or None if no note is tagged.
+    {"note", "state": "verified" | "verifying" | "not_confirmed" | "no_range",
+     "trips", "streak" (clean trips in a row, newest back), "last_bad", "moved"}.
+    moved (misfires only) = (before cylinder, after cylinder, trips) when the
+    cylinder that misfired most changed after the note."""
+    fixes = fix_notes(issue, notes)
+    if not fixes:
+        return None
+    note = fixes[-1]
+    out = {"note": note, "state": "no_range", "trips": 0, "streak": 0, "last_bad": None, "moved": None}
+    if checks is None:
+        return out
+    day = _note_day(note)
+    after = [c for c in checks if c[0] >= day + timedelta(days=1)]  # the note's own day is left out
+    for c in reversed(after):
+        if not c[1]:
+            break
+        out["streak"] += 1
+    bad = [c[0] for c in after if not c[1]]
+    out.update(trips=len(after), last_bad=bad[-1] if bad else None,
+               state="verified" if out["streak"] >= VERIFY_TRIPS else "not_confirmed" if bad else "verifying")
+    if issue["metric"] == MISFIRES.name and after:
+        before = _top_cylinder([c for c in checks if c[0] < day][-BEFORE_TRIPS:])
+        now_top = _top_cylinder(after)
+        if before and now_top and before[0] != now_top[0] and now_top[1] >= 2:
+            out["moved"] = (before[0], now_top[0], now_top[1], len(after))
+    return out
+
+
+def verification_text(issue, v):
+    """One plain sentence for a verification() result."""
+    if v is None:
+        return ""
+    n = v["note"]
+    fix = f'{n["text"]} ({_note_day(n):%b %d})'
+    what = "a misfire" if issue["metric"] == MISFIRES.name else "outside the normal range"
+    if v["state"] == "no_range":
+        text = f"Fix logged: {fix}. It can be checked once this metric has a normal range."
+    elif v["state"] == "verified":
+        text = f"Fix verified: {v['streak']} clean trips in a row since {fix}."
+    elif v["state"] == "not_confirmed":
+        text = (f"Fix not confirmed: {fix}, then {what} on {v['last_bad']:%b %d}; "
+                f"{v['streak']} clean trip{'s' if v['streak'] != 1 else ''} since.")
+    elif v["trips"]:
+        text = f"Verifying fix: {fix}. {v['streak']} of {VERIFY_TRIPS} clean trips in a row."
+    else:
+        text = f"Verifying fix: {fix}. No trips since yet; it needs {VERIFY_TRIPS} clean trips in a row."
+    if v.get("moved"):
+        was, now_cyl, hit, total = v["moved"]
+        text += (f" Since then cylinder {now_cyl} misfired on {hit} of {total} trips, where cylinder {was} "
+                 "did before: if parts were swapped between those cylinders, the fault moved with them.")
+    return text
 
 
 def visible_issues(issues, now):
@@ -717,26 +831,79 @@ def visible_issues(issues, now):
     return sorted(newest_first, key=lambda i: i.get("status") != "open")  # stable: open ones first
 
 
-def _issue_status(issue):
+def _issue_status(issue, notes=()):
+    """(chip, one line of dates). A closed issue reads "Resolved" when a fix was
+    logged while it was open ("resolved after", which is timing, not proof), else
+    "Cleared" (it went away with no fix logged)."""
     if issue.get("status") == "open":
         return (f'<span class="chip bad">Open</span>',
                 f'evidence since {_parse(issue["since"]):%b %d} · flagged since {_parse(issue["opened"]):%b %d}')
-    return ('<span class="chip ok">Resolved</span>',
-            f'{_parse(issue["since"]):%b %d} to {_parse(issue["closed"]):%b %d}, ok for {bl.CLOSE_AFTER_DAYS + 1} nights since')
+    dates = f'{_parse(issue["since"]):%b %d} to {_parse(issue["closed"]):%b %d}'
+    fixes = fix_notes(issue, notes)
+    if fixes:
+        after = "; ".join(f'{n["text"]} ({_note_day(n):%b %d})' for n in reversed(fixes))
+        return '<span class="chip ok">Resolved</span>', f"{dates} · resolved after: {after}"
+    return '<span class="chip info">Cleared</span>', f"{dates} · cleared on its own (no fix logged)"
 
 
-def _issues_strip(issues, now, link_for):
-    shown = visible_issues(issues, now)
-    if not shown:
+def issue_checks(issue, trips, summaries, base_by_metric, version):
+    """Per-trip clean/not-clean for verifying a fix on this issue (misfire_checks or band_checks)."""
+    committed = [t for t in trips if int(t.get("summary_version", 1)) == version]
+    if issue["metric"] == MISFIRES.name:
+        return misfire_checks(committed)
+    metric = METRICS.get(issue["metric"])
+    b = (base_by_metric.get(issue["metric"]) or {}).get("baseline")
+    if metric is None or not b:
+        return None
+    c, thr = float(b["median"]), float(b["threshold"])
+    points = [(_parse(t), v) for t, v in bl.trip_points(trips, summaries, metric, version)]
+    return band_checks(points, (c - thr, c + thr))
+
+
+def _issues_link(issues, href):
+    """One line on the main page: open issues by name, or a link to the history."""
+    if not issues:
         return ""
-    rows = []
-    for i in shown:
-        chip, when = _issue_status(i)
-        rows.append(f'<li><a href="{escape(link_for(i["metric"]))}">{escape(issue_title(i))}</a> {chip}'
-                    f'<span class="meta">{escape(when)}</span></li>')
-    return (f'<section class="card" id="issues"><h2>Issues</h2><ul class="issuelist">{"".join(rows)}</ul>'
-            '<p class="meta">Tap one for the evidence: when it started, the trips behind it, '
-            'the conditions, and before/after any service log entry.</p></section>')
+    open_ = sorted((i for i in issues if i.get("status") == "open"), key=lambda i: i["opened"], reverse=True)
+    if open_:
+        names = ", ".join(issue_title(i) for i in open_)
+        return (f'<a class="issuelink bad" id="issues" href="{escape(href)}">⚠ {len(open_)} open '
+                f'issue{"s" if len(open_) != 1 else ""}: {escape(names)} →</a>')
+    return f'<a class="issuelink" id="issues" href="{escape(href)}">No open issues · history →</a>'
+
+
+def build_issues_page(vehicle_id, issues, trips, summaries, base_items, now, notes=(),
+                      link_for=lambda issue: "?", back="?"):
+    """Every issue: open ones first with how any fix is going, then the closed
+    history newest first, each with what it was resolved after."""
+    version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
+    base_by_metric = {f'{b["param"]}@{b["window"]}': b for b in base_items if "param" in b}
+
+    def row(i):
+        chip, when = _issue_status(i, notes)
+        v = verification(i, notes, issue_checks(i, trips, summaries, base_by_metric, version))
+        fix = f'<p class="verify {v["state"]}">{escape(verification_text(i, v))}</p>' if v else ""
+        return (f'<li><div><a href="{escape(link_for(i))}">{escape(issue_title(i))}</a> {chip}</div>'
+                f'<p class="meta">{escape(when)}</p>{fix}</li>')
+
+    open_ = sorted((i for i in issues if i.get("status") == "open"), key=lambda i: i["opened"], reverse=True)
+    closed = sorted((i for i in issues if i.get("status") != "open"),
+                    key=lambda i: i.get("closed") or i["opened"], reverse=True)
+    open_html = (f'<ul class="issuelist">{"".join(row(i) for i in open_)}</ul>' if open_
+                 else '<p class="empty">Nothing open. The rules are not flagging anything tonight.</p>')
+    hist_html = (f'<ul class="issuelist">{"".join(row(i) for i in closed)}</ul>' if closed
+                 else '<p class="empty">No closed issues yet.</p>')
+    body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
+            f'<header><h1>Issues</h1><p class="meta">{len(open_)} open · {len(closed)} closed · '
+            f'page built {now:%b %d %H:%M} UTC</p></header>'
+            f'<section class="card"><h2>Open</h2>{open_html}</section>'
+            f'<section class="card"><h2>History</h2>{hist_html}</section>'
+            '<p class="meta">An issue opens the first night a rule flags a metric and closes after '
+            f'{bl.CLOSE_AFTER_DAYS + 1} ok nights on different days. To link a repair to an issue, tick '
+            '"fix attempt" when adding it to the service log; it then counts as verified after '
+            f'{VERIFY_TRIPS} clean trips in a row (for misfires: no misfire on any cylinder; otherwise: inside '
+            'the normal range). "Resolved after" means the fix came first, not that it was the cause.</p>')
+    return _html(f"Issues · DriveWise {vehicle_id}", body)
 
 
 def _bars(rows):
@@ -946,7 +1113,9 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
     span = (since, end)
     t0, t1 = since - timedelta(days=ISSUE_CONTEXT_DAYS), now
     marks = note_marks(notes)
-    chip, when = _issue_status(issue)
+    chip, when = _issue_status(issue, notes)
+    v = verification(issue, notes, issue_checks(issue, trips, summaries, base_by_metric, version))
+    verify = f'<p class="verify {v["state"]}">{escape(verification_text(issue, v))}</p>' if v else ""
     base = base_by_metric.get(issue["metric"]) or {}
     current = base if base.get("status") == "flagged" else {"status": "flagged", "flags": issue.get("flags", [])}
 
@@ -1003,7 +1172,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
                '<p class="meta">Shaded = the issue period. Numbered dashed lines = service log entries.</p>'
                f'{_info_popover(metric, title, "")}</section>')
     body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
-            f'<header><h1>{escape(title)}</h1><p class="meta">{escape(when)}</p>{chip}</header>'
+            f'<header><h1>{escape(title)}</h1><p class="meta">{escape(when)}</p>{chip}{verify}</header>'
             f'{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
             f'{evidence}<p class="meta">Every number here comes from the stored trip data and the fixed rules; '
             'only the explanation is written by the AI. Rules: docs/decisions/0005.</p>')
@@ -1074,7 +1243,11 @@ button:disabled{opacity:.5}
 a{color:var(--series)}
 .issuespan{fill:var(--bad);opacity:.07}
 .issuelist{list-style:none;margin:6px 0;padding:0}.issuelist li{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:6px 0}
-.issuelist a{font-weight:600}
+.issuelist a{font-weight:600}.issuelist li{display:block}.issuelist li p{margin:2px 0}
+.issuelink{display:block;margin:8px 0;padding:10px 12px;border:1px solid var(--grid);background:var(--surface);border-radius:10px;font-weight:600;text-decoration:none}
+.issuelink.bad{color:var(--bad);border-color:currentColor}
+.verify{margin:6px 0;font-size:14px}.verify.verified{color:var(--good)}.verify.not_confirmed{color:var(--bad)}
+.fixtag{font-size:12px;color:var(--muted)}.fixbox{display:block;margin:6px 0;font-size:14px}
 .dims{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px 16px}
 .dim .meta{margin:8px 0 2px}
 .brow{display:grid;grid-template-columns:9.5em minmax(0,1fr) 2em;align-items:center;gap:6px;font-size:13px;margin:2px 0}
@@ -1089,7 +1262,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
     """Return the full HTML page. link(r=..., v=...) builds a URL that keeps the access key.
     upload = handler.upload_form() output to show the upload card (and the
     service log's add/delete forms), or None. notes = [{"id", "date", "text"}].
-    issues = ISSUE items; open and recently closed ones get a strip linking to their pages."""
+    issues = ISSUE items: a one-line link to the Issues page, and fix-attempt ticks on the note form."""
     range_key = range_key if range_key in RANGES else DEFAULT_RANGE
     days = RANGES[range_key][1]
     version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
@@ -1143,11 +1316,11 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
         f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
         f'{overall}</header><nav>{nav}</nav>'
-        f'{_issues_strip(issues, now, lambda m: link(r=range_key, v=vehicle_id, i=m))}'
+        f'{_issues_link(issues, link(r=range_key, v=vehicle_id, p="issues"))}'
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
-        f'{_service_card(notes, now, link(v=vehicle_id) if upload else None, note_message)}'
+        f'{_service_card(notes, now, link(v=vehicle_id) if upload else None, note_message, issues)}'
         f'<h3>Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1, marks,
                                                          base_by_metric.get(MISFIRES.name)))}'
         f'<h3>Transmission</h3>{cards(TRANSMISSION, True)}'

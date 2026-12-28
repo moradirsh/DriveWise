@@ -87,3 +87,40 @@ comes from Claude ("rules detect, AI explains"). The page needs no JavaScript.
   it, the way misfires did.
 - The fire drill now also checks that the Issues list shows and that the issue
   page loads.
+
+## Update: fix attempts, verification and the Issues page
+The issue page answered "what's wrong", but not "did my repair work". Any note
+logged while an issue was open could have counted as a fix, but then an oil
+change would read as the thing that fixed a misfire.
+
+- **Fix tags.** On the upload link, the note form shows one checkbox per open
+  issue ("This is a fix attempt for: Cylinder 1 misfires"). The note's JSON
+  keeps the ticked metric names in `fixes`; unknown names are dropped. I
+  decide what a fix is, not a keyword match and not the model: I did the work,
+  so I know, and an AI guess shouldn't decide an issue's status.
+- **Verification** (`stats.verification`). The latest fix note for an issue
+  starts it. Every trip after the note's day is clean or not:
+  - misfires: no misfire on any cylinder;
+  - other metrics: inside tonight's normal range (no range yet: "can be
+    checked once this metric has a normal range").
+
+  States: verifying (n of 5 clean in a row), verified (5 clean in a row), not
+  confirmed (a bad trip after the note; the streak restarts). This is
+  deliberately stricter than closing: the misfire rule stops firing at 2 of 5
+  trips, so an issue can close while a cylinder still misfires sometimes. When
+  the cylinder that misfires most changes after the note, the page says so,
+  since after a coil swap that is the diagnosis.
+- **Resolved vs cleared.** A closed issue with a fix note dated between its
+  evidence start and its close reads "Resolved: resolved after <note>"; with
+  none, "Cleared: cleared on its own". "After" is timing, not proof; the
+  verification is the evidence.
+- **Issues page** (`&p=issues`): open issues with how each fix is going, then
+  every closed issue, newest first (nothing ages out). Rows link to the exact
+  issue (`&i=<metric>&o=<opened>`), so older issues of the same metric stay
+  reachable. The main page keeps one line ("⚠ 1 open issue: ... →") instead of a
+  list.
+- **Email.** Each finding gets a "Details:" link to its issue page, plus one
+  link to the Issues page.
+
+Still no new AWS resources or permissions: verification is computed when the
+page is built, from the trips and notes it already reads.

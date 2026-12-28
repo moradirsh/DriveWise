@@ -291,10 +291,10 @@ def upload_env(monkeypatch):
     monkeypatch.setenv("UPLOAD_KEY_PARAM", "/drivewise/upload-key")
 
 
-def ucall(u=None, k=None, keys=BOTH, s3=None):
+def ucall(u=None, k=None, keys=BOTH, s3=None, table=None):
     qs = {key: val for key, val in (("u", u), ("k", k)) if val is not None}
     event = {"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": qs}
-    return h.handler(event, table=FakeTable(items(), page_size=100), s3=s3 or UploadS3(),
+    return h.handler(event, table=table or FakeTable(items(), page_size=100), s3=s3 or UploadS3(),
                      ssm=KeysSSM(keys), now=NOW)
 
 
@@ -600,21 +600,142 @@ def _issue(metric="coolant_temp_c@warm_cruise", status="open", since="2026-11-29
     return i
 
 
-def test_main_page_lists_open_and_recently_closed_issues_only():
-    its = items() + [_issue(),
-                     _issue("ltft_b1_pct@warm_cruise", "closed", closed="2026-12-03T11:00:00Z"),
-                     _issue("ctrl_module_v@all", "closed", opened="2026-09-01T11:00:00Z",
-                            closed="2026-09-05T11:00:00Z")]  # closed > 30 days ago
+def test_main_page_has_one_line_linking_to_the_issues_page():
+    its = items() + [_issue(), _issue("ltft_b1_pct@warm_cruise", "closed", closed="2026-12-03T11:00:00Z")]
     body = call(table=FakeTable(its, page_size=100))["body"]
-    assert 'id="issues"' in body
-    assert "Coolant temperature, cruise</a>" in body and "Long-term fuel trim, cruise</a>" in body
-    assert "Charging voltage</a>" not in body
-    assert body.index("Coolant temperature, cruise</a>") < body.index("Long-term fuel trim, cruise</a>")
-    assert f"k={KEY}" in body and "i=coolant_temp_c%40warm_cruise" in body
+    assert 'id="issues"' in body and "⚠ 1 open issue: Coolant temperature, cruise →" in body
+    assert f"k={KEY}" in body and "p=issues" in body
+    closed_only = call(table=FakeTable(items() + [_issue(status="closed", closed="2026-12-03T11:00:00Z")],
+                                       page_size=100))["body"]
+    assert "No open issues · history →" in closed_only
 
 
 def test_no_issues_no_strip():
     assert 'id="issues"' not in call()["body"]
+
+
+def test_issues_page_lists_open_then_full_history():
+    its = items() + [_issue(),
+                     _issue("ltft_b1_pct@warm_cruise", "closed", closed="2026-12-03T11:00:00Z"),
+                     _issue("ctrl_module_v@all", "closed", since="2026-08-30T18:00:00Z",
+                            opened="2026-09-01T11:00:00Z", closed="2026-09-05T11:00:00Z")]
+    resp = call(table=FakeTable(its, page_size=100), p="issues")
+    body = resp["body"]
+    assert resp["statusCode"] == 200 and "<script" not in body and "<h1>Issues</h1>" in body
+    assert "1 open · 2 closed" in body
+    assert body.index("Coolant temperature, cruise</a>") < body.index("Long-term fuel trim, cruise</a>") \
+        < body.index("Charging voltage</a>")  # open first, then history newest first (old ones kept)
+    assert "cleared on its own (no fix logged)" in body
+    assert "o=2026-09-01T11%3A00%3A00Z" in body  # each row links to that exact issue
+    assert call(p="nope")["statusCode"] == 404
+
+
+def test_older_issue_of_the_same_metric_can_be_opened():
+    its = items() + [_issue(status="closed", since="2026-09-01T18:00:00Z", opened="2026-09-02T11:00:00Z",
+                            closed="2026-09-06T11:00:00Z"), _issue()]
+    body = call(table=FakeTable(its, page_size=100), i="coolant_temp_c@warm_cruise",
+                o="2026-09-02T11:00:00Z")["body"]
+    assert "Sep 01 to Sep 06" in body
+    assert call(table=FakeTable(its, page_size=100), i="coolant_temp_c@warm_cruise",
+                o="2026-01-01T00:00:00Z")["statusCode"] == 404
+
+
+# --- fix attempts ---
+
+def _trip(day, counts):
+    return {"start": f"2026-12-{day:02d}T18:00:00Z", "summary_version": 5,
+            "misfires": {"emission_cyl": [Decimal(c) for c in counts]}}
+
+
+def _note(day, text="Swapped coils 1 and 2", fixes=("misfires@trip",)):
+    return {"id": f"2026-12-{day:02d}_abcdef12", "date": f"2026-12-{day:02d}", "text": text, "fixes": list(fixes)}
+
+
+MISFIRE_ISSUE = {"metric": "misfires@trip", "status": "open", "since": "2026-12-01T18:00:00Z",
+                 "opened": "2026-12-02T11:00:00Z",
+                 "flags": [{"type": "repeat_cylinder", "cylinder": 1}]}
+
+
+def _verify(trips, notes, issue=MISFIRE_ISSUE):
+    return st.verification(issue, notes, st.misfire_checks(trips))
+
+
+def test_untagged_notes_are_not_fixes():
+    trips = [_trip(d, [1, 0, 0, 0]) for d in (1, 2, 3)]
+    assert _verify(trips, [_note(2, "Oil change", fixes=())]) is None
+    assert _verify(trips, [_note(2, fixes=("coolant_temp_c@warm_cruise",))]) is None  # tagged for another issue
+
+
+def test_fix_is_verified_after_five_clean_trips_in_a_row():
+    before = [_trip(d, [2, 0, 0, 0]) for d in (1, 2, 3)]
+    note = [_note(4)]
+    assert _verify(before, note)["state"] == "verifying"
+    assert "No trips since yet" in st.verification_text(MISFIRE_ISSUE, _verify(before, note))
+    same_day = before + [_trip(4, [3, 0, 0, 0])]  # the note's own day is left out
+    v = _verify(same_day + [_trip(d, [0, 0, 0, 0]) for d in (5, 6, 7)], note)
+    assert (v["state"], v["streak"], v["trips"]) == ("verifying", 3, 3)
+    assert "3 of 5 clean trips in a row" in st.verification_text(MISFIRE_ISSUE, v)
+    v = _verify(same_day + [_trip(d, [0, 0, 0, 0]) for d in (5, 6, 7, 8, 9)], note)
+    assert v["state"] == "verified"
+    assert st.verification_text(MISFIRE_ISSUE, v).startswith("Fix verified: 5 clean trips in a row since "
+                                                             "Swapped coils 1 and 2 (Dec 04)")
+
+
+def test_a_misfire_after_the_fix_is_not_confirmed_and_resets_the_streak():
+    trips = ([_trip(d, [2, 0, 0, 0]) for d in (1, 2, 3)] + [_trip(5, [0, 0, 0, 0]), _trip(6, [1, 0, 0, 0])]
+             + [_trip(d, [0, 0, 0, 0]) for d in (7, 8)])
+    v = _verify(trips, [_note(4)])
+    assert (v["state"], v["streak"]) == ("not_confirmed", 2)
+    assert "then a misfire on Dec 06; 2 clean trips since." in st.verification_text(MISFIRE_ISSUE, v)
+
+
+def test_misfire_moving_cylinder_after_a_swap_is_called_out():
+    trips = [_trip(d, [2, 0, 0, 0]) for d in (1, 2, 3)] + [_trip(d, [0, 3, 0, 0]) for d in (5, 6, 7)]
+    v = _verify(trips, [_note(4)])
+    assert v["state"] == "not_confirmed" and v["moved"] == (1, 2, 3, 3)
+    assert "cylinder 2 misfired on 3 of 3 trips, where cylinder 1 did before" in st.verification_text(MISFIRE_ISSUE, v)
+
+
+def test_band_checks_verify_other_metrics():
+    pts = [(datetime(2026, 12, d, 18, tzinfo=timezone.utc), v) for d, v in ((5, 9.0), (6, 5.0), (7, 5.5))]
+    issue = dict(MISFIRE_ISSUE, metric="ltft_b1_pct@warm_cruise")
+    v = st.verification(issue, [_note(4, "Replaced PCV valve", fixes=(issue["metric"],))],
+                        st.band_checks(pts, (4.0, 7.0)))
+    assert (v["state"], v["streak"], v["last_bad"].day) == ("not_confirmed", 2, 5)
+    assert "outside the normal range on Dec 05" in st.verification_text(issue, v)
+    no_range = st.verification(issue, [_note(4, fixes=(issue["metric"],))], st.band_checks(pts, None))
+    assert no_range["state"] == "no_range"
+
+
+def test_closed_issue_says_what_it_was_resolved_after():
+    closed = dict(MISFIRE_ISSUE, status="closed", closed="2026-12-12T11:00:00Z")
+    _, when = st._issue_status(closed, [_note(4), _note(9, "Oil change", fixes=())])
+    assert when == "Dec 01 to Dec 12 · resolved after: Swapped coils 1 and 2 (Dec 04)"
+    chip, when = st._issue_status(closed, [_note(4, "Oil change", fixes=())])
+    assert "Cleared" in chip and "cleared on its own" in when
+    late = [_note(20)]  # logged after it closed: not what it was resolved after
+    assert "cleared on its own" in st._issue_status(closed, late)[1]
+
+
+def test_issue_page_shows_how_the_fix_is_going():
+    trips = [_trip(d, [2, 0, 0, 0]) for d in (1, 2, 3)] + [_trip(d, [0, 0, 0, 0]) for d in (5, 6)]
+    page = st.build_issue_page("mazda6", MISFIRE_ISSUE, trips, [], [], None, NOW, [_note(4)], "?back")
+    assert 'class="verify verifying"' in page and "2 of 5 clean trips in a row" in page
+
+
+def test_note_can_be_tagged_as_a_fix_for_an_open_issue(upload_env):
+    s3 = NotesS3()
+    r = post(s3, "action=add&date=2026-12-01&note=Swapped+coils&fixes=misfires%40trip&fixes=bogus")
+    assert r["headers"]["Location"].endswith("n=added#service")
+    [body] = s3.objects.values()
+    assert json.loads(body)["fixes"] == ["misfires@trip"]  # unknown names dropped
+    table = FakeTable(items() + [_issue("misfires@trip", flags=[{"type": "repeat_cylinder", "cylinder": 1}])],
+                      page_size=100)
+    page = ucall(u=UKEY, s3=s3, table=table)["body"]
+    assert 'name="fixes" value="misfires@trip"' in page and "fix attempt for: <b>Cylinder 1 misfires</b>" in page
+    assert "fix for: Cylinder 1 misfires" in page
+    view = ucall(k=KEY, s3=s3, table=table)["body"]
+    assert 'name="fixes"' not in view  # view link: no form
 
 
 def test_issue_page_gathers_the_evidence():

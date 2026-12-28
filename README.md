@@ -99,6 +99,13 @@ while it sits idle.
      (cold or warm, idle or under load, RPM, minutes since start). That's the part that
      tells a coil from a plug from an air leak, and the before/after shows whether a
      repair actually worked.
+   - Fix verification: when I log a repair I tick which open issue it's meant to fix
+     (an oil change stays a plain note). Every trip after it is judged clean or not by
+     a fixed test, and the fix only counts as verified after 5 clean trips in a row,
+     which is stricter than the issue closing. If a misfire moves to another cylinder
+     after swapping parts, the page says so. An Issues page keeps the full history:
+     what's open, how each fix is going, and what each closed issue was resolved after.
+     The alert email links each finding straight to its issue page.
    - Recording quality: each trip records how well it was logged (read interval,
      pauses, missing sensors). Measuring my 35 drives showed the long gaps were
      engine-off stops with good data on both sides, so nothing is thrown out; the page
@@ -135,7 +142,7 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 174 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 184 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

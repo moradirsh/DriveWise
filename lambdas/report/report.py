@@ -11,6 +11,7 @@ Division of labour ("rules detect, AI explains"):
     the flags, so a real problem is never silently dropped.
 """
 import json
+from urllib.parse import urlencode
 
 # Severity per flag type, worst first. Fixed limits broken = get it checked;
 # a sustained change = keep an eye on it; one odd trip = just information.
@@ -212,11 +213,15 @@ def render_email(vehicle_id, report, level, kind, day, stats_link=None):
         lines += [f"- {f['metric']}", f"  {f['explanation']}"]
         if f.get("likely_causes"):
             lines.append("  Likely causes: " + "; ".join(f["likely_causes"]))
-        lines += [f"  Next check: {f['next_check']}", ""]
+        lines.append(f"  Next check: {f['next_check']}")
+        if stats_link:  # straight to the evidence: the issue page for this metric
+            lines.append("  Details: " + stats_link + "&" + urlencode({"i": f["metric"]}))
+        lines.append("")
     if report.get("data_notes"):
         lines += ["Data notes: " + report["data_notes"], ""]
     if stats_link:
-        lines += ["Charts for every metric: " + stats_link, ""]
+        lines += ["Charts for every metric: " + stats_link,
+                  "All issues and fixes: " + stats_link + "&p=issues", ""]
     lines.append("Flags come from fixed rules (docs/decisions/0005).")
     subject = f"DriveWise {vehicle_id} {kind} {day}: {title}"
     return subject[:100], "\n".join(lines)
