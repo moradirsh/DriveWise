@@ -1099,9 +1099,26 @@ def _html(title, body):
             f'<title>{escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>')
 
 
+def _tried_card(issue, now, action, message=None):
+    """Upload link only, open issues only: log a fix attempt for this issue in one step.
+    It is an ordinary service log note with this issue ticked (see verification())."""
+    msg = f'<p class="meta" role="status">{escape(NOTE_MESSAGES[message])}</p>' if message in NOTE_MESSAGES else ""
+    return (f'<section class="card" id="tried"><h2>Tried something?</h2>{msg}'
+            f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="add">'
+            f'<input type="hidden" name="fixes" value="{escape(issue["metric"])}">'
+            f'<input type="hidden" name="issue" value="{escape(issue["metric"])}">'
+            f'<input type="date" name="date" value="{now:%Y-%m-%d}" required>'
+            f'<input class="note" name="note" maxlength="{NOTE_MAX_CHARS}" required '
+            'placeholder="e.g. Swapped coils 1 and 2"><button type="submit">Log it</button></form>'
+            f'<p class="meta">Saved to the service log as a fix attempt for this issue. The next trips are '
+            f'checked, and it counts as verified after {VERIFY_TRIPS} clean trips in a row.</p></section>')
+
+
 def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, now, notes=(),
-                     back="?"):
-    """One issue's evidence page. issue = an ISSUE item (baseline.update_issues)."""
+                     back="?", action=None, message=None):
+    """One issue's evidence page. issue = an ISSUE item (baseline.update_issues).
+    action = the note form URL (upload link only): adds the "Tried something?" box
+    while the issue is open."""
     version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
     committed = [t for t in trips if int(t.get("summary_version", 1)) == version]
     base_by_metric = {f'{b["param"]}@{b["window"]}': b for b in base_items if "param" in b}
@@ -1116,6 +1133,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
     chip, when = _issue_status(issue, notes)
     v = verification(issue, notes, issue_checks(issue, trips, summaries, base_by_metric, version))
     verify = f'<p class="verify {v["state"]}">{escape(verification_text(issue, v))}</p>' if v else ""
+    tried = _tried_card(issue, now, action, message) if action and issue.get("status") == "open" else ""
     base = base_by_metric.get(issue["metric"]) or {}
     current = base if base.get("status") == "flagged" else {"status": "flagged", "flags": issue.get("flags", [])}
 
@@ -1173,7 +1191,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
                f'{_info_popover(metric, title, "")}</section>')
     body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
             f'<header><h1>{escape(title)}</h1><p class="meta">{escape(when)}</p>{chip}{verify}</header>'
-            f'{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
+            f'{tried}{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
             f'{evidence}<p class="meta">Every number here comes from the stored trip data and the fixed rules; '
             'only the explanation is written by the AI. Rules: docs/decisions/0005.</p>')
     return _html(f"{title} · DriveWise {vehicle_id}", body)

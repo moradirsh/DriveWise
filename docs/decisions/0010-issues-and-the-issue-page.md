@@ -97,7 +97,11 @@ change would read as the thing that fixed a misfire.
   issue ("This is a fix attempt for: Cylinder 1 misfires"). The note's JSON
   keeps the ticked metric names in `fixes`; unknown names are dropped. I
   decide what a fix is, not a keyword match and not the model: I did the work,
-  so I know, and an AI guess shouldn't decide an issue's status.
+  so I know, and an AI guess shouldn't decide an issue's status. An open
+  issue's page (upload link only) also has a "Tried something?" box: the same
+  note with that issue already ticked, which then returns to the issue page.
+  Only that page's CSP allows a form post back to itself (`form-action 'self'`);
+  the view link keeps `form-action 'none'`.
 - **Verification** (`stats.verification`). The latest fix note for an issue
   starts it. Every trip after the note's day is clean or not:
   - misfires: no misfire on any cylinder;

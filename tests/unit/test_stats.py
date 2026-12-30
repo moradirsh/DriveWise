@@ -788,3 +788,32 @@ def test_misfire_breakdown_needs_a_clear_majority_to_say_it():
     assert dict(table["Engine"]) == {"cold (under 80 °C)": 1, "warm": 1}
     _, _, said = st.misfire_breakdown(ev + [dict(ev[0], t_s=20)])
     assert "2 with the engine cold" in said and "2 at idle" in said
+
+
+def _issue_get(qs, table, s3):
+    event = {"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": qs}
+    return h.handler(event, table=table, s3=s3, ssm=KeysSSM(BOTH), now=NOW)
+
+
+def test_issue_page_tried_something_box_on_the_upload_link_only(upload_env):
+    s3 = NotesS3()
+    misfire = _issue("misfires@trip", flags=[{"type": "repeat_cylinder", "cylinder": 1}])
+    table = FakeTable(items() + [misfire], page_size=100)
+    up = _issue_get({"u": UKEY, "v": "mazda6", "i": "misfires@trip"}, table, s3)
+    assert 'id="tried"' in up["body"] and 'name="fixes" value="misfires@trip"' in up["body"]
+    assert "form-action 'self'" in up["headers"]["Content-Security-Policy"]
+    view = _issue_get({"k": KEY, "v": "mazda6", "i": "misfires@trip"}, table, s3)
+    assert 'id="tried"' not in view["body"] and "form-action 'none'" in view["headers"]["Content-Security-Policy"]
+    closed = FakeTable(items() + [dict(misfire, status="closed", closed="2026-12-05T11:00:00Z")], page_size=100)
+    assert 'id="tried"' not in _issue_get({"u": UKEY, "v": "mazda6", "i": "misfires@trip"}, closed, s3)["body"]
+
+
+def test_tried_something_saves_a_fix_and_returns_to_the_issue(upload_env):
+    s3 = NotesS3()
+    r = post(s3, "action=add&date=2026-12-06&note=Swapped+coils&fixes=misfires%40trip&issue=misfires%40trip")
+    assert r["statusCode"] == 303 and "i=misfires%40trip" in r["headers"]["Location"]
+    assert r["headers"]["Location"].endswith("n=added#tried")
+    [body] = s3.objects.values()
+    assert json.loads(body)["fixes"] == ["misfires@trip"]
+    odd = post(s3, "action=add&date=2026-12-06&note=x&issue=https%3A%2F%2Fevil")  # unknown: back to the log
+    assert odd["headers"]["Location"].endswith("#service") and "evil" not in odd["headers"]["Location"]

@@ -9,7 +9,8 @@
                                              and the service log's add/delete forms
   POST <function url>/?u=<upload key>&v=<vehicle>   add or delete a service log note
                                              (optionally tagged as a fix attempt for open
-                                             issues), then 303 back to the page
+                                             issues), then 303 back to the page (or to the
+                                             issue page, for its "Tried something?" box)
 
 The URL itself is public, so the page is protected by long random keys kept
 in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
@@ -294,9 +295,13 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
         today = (now or datetime.now(timezone.utc)).date()
         result = "bad" if form is None else save_note(s3, bucket, vehicle_id, form, today)
         print(json.dumps({"service_note": result, "vehicle": vehicle_id}))
+        # Back to where the note was added: an issue page's "I tried something" box, or the service log.
+        back_to = ((form or {}).get("issue") or [""])[0]
+        location = (link(v=vehicle_id, i=back_to, n=result) + "#tried" if back_to in st.METRICS
+                    else link(v=vehicle_id, n=result) + "#service")
         # 303: the browser reloads the page with GET, so a refresh can't re-post.
         return {"statusCode": 303, "body": "",
-                "headers": {"Location": link(v=vehicle_id, n=result) + "#service", "Cache-Control": "no-store",
+                "headers": {"Location": location, "Cache-Control": "no-store",
                             "Referrer-Policy": "no-referrer"}}
 
     issue_metric, page_name = qs.get("i"), qs.get("p")
@@ -313,10 +318,12 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
         if issue is None:
             return NOT_FOUND
         page = st.build_issue_page(vehicle_id, issue, trips, summaries, base, report,
-                                   now or datetime.now(timezone.utc), notes, link(r=range_key, v=vehicle_id))
+                                   now or datetime.now(timezone.utc), notes, link(r=range_key, v=vehicle_id),
+                                   action=link(v=vehicle_id) if can_upload else None,
+                                   message=qs.get("n") if can_upload else None)
         print(json.dumps({"stats_page": vehicle_id, "issue": issue_metric,
                           "ms": int((time.monotonic() - started) * 1000)}))
-        return _response(200, page)
+        return _response(200, page, headers("form-action 'self'") if can_upload else None)
     if page_name == "issues":
         page = st.build_issues_page(vehicle_id, issues, trips, summaries, base,
                                     now or datetime.now(timezone.utc), notes,
