@@ -213,6 +213,25 @@ the tradeoffs.
 - [0007: One dashboard, no custom metrics](docs/decisions/0007-dashboard-without-custom-metrics.md)
 - [0008: Phone stats page on a Lambda Function URL](docs/decisions/0008-stats-page-on-a-function-url.md)
 - [0009: Upload drives from the phone](docs/decisions/0009-upload-from-the-phone.md)
+- [0010: Issues, fix verification and the issue page](docs/decisions/0010-issues-and-the-issue-page.md)
+
+## If it had more users
+Most of it already works per vehicle. Normal ranges aren't typed in: each one is
+learned from that car's own last 30 trips, after a 5-trip learning period, and a
+second car would get its own automatically. What I set by hand are floors (the
+smallest change worth reporting), fixed safety limits and the rule shapes. Those
+are engineering judgments about gasoline engines, not about me, and they should stay
+fixed: limits learned from a car that was already faulty would call the fault
+normal.
+
+What's specific to my car is the sensor list. My transmission, misfire and gear
+sensors come from Car Scanner's SkyActiv profile, and another car logs different
+names, units and sensors. That's where I'd use AI: when a new car's first CSV
+arrives, Claude suggests which canonical sensor each unknown name maps to and its
+unit, the owner confirms once, and the mapping is saved. It reads labels; it never
+sets thresholds or decides a flag. The rest is plumbing: cylinder count and the
+per-car temperature effect measured per vehicle instead of written for mine, and
+accounts instead of secret links.
 
 ## What I learned
 - **My real data proved my assumptions wrong.** I planned to watch short-term fuel
