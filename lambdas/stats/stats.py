@@ -353,6 +353,24 @@ def _status_chip(base, n_points):
     return '<span class="chip info">No data yet</span>'
 
 
+def _outside_html(base):
+    """' Outside 38 °C ...' when a flagged trip was beyond the temperatures its normal range was learned in."""
+    if (base or {}).get("status") != "flagged":
+        return ""
+    note = rp_outside_note(base)
+    return f' <span class="tempnote">{escape(note)}</span>' if note else ""
+
+
+def rp_outside_note(base):
+    """Same sentence as the report's rule text (report.outside_note), kept here so the page needs no report code."""
+    o = (base or {}).get("outside") or {}
+    if not o.get("beyond"):
+        return ""
+    lo, hi = (_fmt(float(x)) for x in o["learned_c"])
+    return (f"Outside {_fmt(float(o['latest_c']))} °C on the latest trip, {o['beyond']} than any trip in the "
+            f"normal range ({lo} to {hi} °C): the weather may explain part of it.")
+
+
 def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True, marks=()):
     title = TITLES.get(metric.name, metric.name)
     band, facts = None, []
@@ -375,7 +393,8 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True, marks=
     trend = trend_line(points) if show_trend else None
     return (f'<section class="card" id="{_anchor(metric.name)}"><div class="head">'
             f'<h2>{escape(title)}</h2>{chip}</div>'
-            f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}</p>'
+            f'<p class="says">{escape(describe(metric, points, base if monitored else None, unit, band, trend))}'
+            f'{_outside_html(base) if monitored else ""}</p>'
             f'<p class="facts">{escape(" · ".join(facts))}</p>'
             f'{svg_chart(points, t0, t1, band, limits, unit, title, trend, marks)}'
             f'{_info_popover(metric, title, rows)}</section>')
@@ -490,23 +509,52 @@ def _misfire_card(trips, days, now, t0, t1, marks=(), base=None):
             f'{_info_popover(MISFIRES, title, rows)}</section>')
 
 
-def _split_bar(totals):
-    """One horizontal bar: share of driving time per speed band, with a legend."""
+def _split_bar(totals, labels=SPLIT_LABELS, what="speed", suffix=lambda key: " km/h" if key != "stopped" else ""):
+    """One horizontal bar: share of driving time per band (speed, or gear), with a legend."""
     whole = sum(totals.values())
     if whole <= 0:
         return ""
     x, segs, legend = 0.0, [], []
-    for i, (key, label) in enumerate(SPLIT_LABELS, start=1):
+    for i, (key, label) in enumerate(labels, start=1):
         share = totals.get(key, 0) / whole
         if share > 0:
             segs.append(f'<rect class="seg s{i}" x="{x:.2f}" y="0" width="{max(share * 100 - 0.6, 0.3):.2f}" '
-                        f'height="10" rx="2"><title>{label} km/h: {share:.0%}</title></rect>')
-        legend.append(f'<span><i class="sw s{i}"></i>{label}{" km/h" if key != "stopped" else ""} '
-                      f'<b>{share:.0%}</b></span>')
+                        f'height="10" rx="2"><title>{label}{suffix(key)}: {share:.0%}</title></rect>')
+        legend.append(f'<span><i class="sw s{i}"></i>{label}{suffix(key)} <b>{share:.0%}</b></span>')
         x += share * 100
     return ('<svg class="split" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" '
-            'aria-label="Share of driving time by speed">' + "".join(segs) + "</svg>"
+            f'aria-label="Share of driving time by {what}">' + "".join(segs) + "</svg>"
             f'<p class="legend">{"".join(legend)}</p>')
+
+
+# Gears (TRIP "gears", ingest's gear_stats). Context only, in the Transmission section.
+GEAR_GROUPS = (("low", "1st-2nd", ("1", "2")), ("mid", "3rd-4th", ("3", "4")),
+               ("fifth", "5th", ("5",)), ("sixth", "6th", ("6",)))
+UPSHIFT = bl.Metric("upshift_rpm_median", "trip", floor=0,
+                    why="Typical RPM just before an upshift, per trip (gear is read about every 1.8 s, so it's "
+                        "approximate). Higher = harder acceleration. On similar driving, an automatic that "
+                        "starts shifting later or less consistently over months is worth a fluid check.")
+TITLES[UPSHIFT.name] = "Upshift RPM per trip"
+
+
+def _gear_card(trips, days, now):
+    picked = [t["gears"] for t in trips if t.get("gears")
+              and (not days or _parse(t["start"]) >= now - timedelta(days=days))]
+    head = '<section class="card" id="gears"><div class="head"><h2>Gears</h2><span class="chip info">Context</span></div>'
+    if not picked:
+        return head + '<p class="empty">No gear readings yet (logged since the transmission sensors were added).</p></section>'
+    totals = {key: sum(float(g.get("time_s", {}).get(n, 0)) for g in picked for n in gears)
+              for key, _, gears in GEAR_GROUPS}
+    shifts = sorted({k for g in picked for k in g.get("upshift_rpm", {})}, key=lambda k: int(k.split("-")[0]))
+    cells = "".join(
+        f'<div><span class="tname">{escape(k.replace("-", "→"))}</span>'
+        f'<span class="tval">{median(float(g["upshift_rpm"][k]) for g in picked if k in g.get("upshift_rpm", {})):,.0f}</span></div>'
+        for k in shifts)
+    return (head + f'<p class="meta">Time in gear ({len(picked)} trips)</p>'
+            f'{_split_bar(totals, [(k, label) for k, label, _ in GEAR_GROUPS], "gear", lambda key: "")}'
+            + (f'<p class="meta">Typical upshift RPM</p><div class="kpis">{cells}</div>' if cells else "")
+            + '<p class="meta">Approximate: gear is read about every 1.8 s, so this is the RPM at the last '
+            'reading before the gear number went up.</p></section>')
 
 
 def _driving_summary(trips, days, now):
@@ -547,11 +595,31 @@ def _tile(metric, points, base, unit):
     if b:
         c, thr = float(b["median"]), float(b["threshold"])
         band = (c - thr, c + thr)
-    latest = f"{_fmt(points[-1][1])} {unit}" if points else "–"
+    unit = "" if unit == UNIT_LABEL["rpm/kph"] else unit  # the tile name already says it; keeps one line
+    latest = f"{_fmt(points[-1][1])} {unit}".strip() if points else "–"
     return (f'<a class="tile" href="#{_anchor(metric.name)}">'
             f'<span class="tname">{escape(SHORT.get(metric.name, metric.name))}</span>'
             f'<span class="tval"><span class="{cls}">{icon}</span> {escape(latest)}</span>'
             f'{sparkline(points, band, status == "flagged")}</a>')
+
+
+def _misfire_tile(trips, days, now, base):
+    """Overview tile for misfires: the cylinder and how many recent trips when
+    flagged, else the latest trip's count. Same look as the other tiles."""
+    points = _driving_points(sorted((t for t in trips if (t.get("misfires") or {}).get("emission") is not None),
+                                    key=lambda t: t["start"]), "emission", days, now, field="misfires")
+    status = (base or {}).get("status")
+    icon, cls = {"flagged": ("⚠", "bad"), "ok": ("✓", "ok")}.get(status, ("…", "info"))
+    flags = [f for f in (base or {}).get("flags", []) if f.get("cylinder") is not None]
+    if flags:
+        f = max(flags, key=lambda f: int(f["value"]))
+        cyls = "/".join(str(int(x["cylinder"])) for x in sorted(flags, key=lambda x: int(x["cylinder"])))
+        value = f'cyl {cyls} · {int(f["value"])} of {int(f["trips_checked"])}'
+    else:
+        value = f"{int(points[-1][1])} last trip" if points else "–"
+    return (f'<a class="tile" href="#{_anchor(MISFIRES.name)}"><span class="tname">Misfires</span>'
+            f'<span class="tval"><span class="{cls}">{icon}</span> {escape(value)}</span>'
+            f'{sparkline(points, None, status == "flagged")}</a>')
 
 
 def _info_popover(metric, title, rows):
@@ -571,17 +639,22 @@ def _report_block(report):
     if not report:
         return '<section class="card"><h2>Latest report</h2><p>No report yet.</p></section>'
     r = report.get("report") or {}
+    found = r.get("findings", [])
     findings = "".join(
-        f'<li><b>{escape(f.get("metric", ""))}</b>: {escape(f.get("explanation", ""))}'
-        f'<br><i>Next check:</i> {escape(f.get("next_check", ""))}</li>'
-        for f in r.get("findings", []))
+        f'<li><b>{escape(TITLES.get(f.get("metric", ""), f.get("metric", "")))}</b>: '
+        f'{escape(f.get("explanation", ""))}<br><i>Next check:</i> {escape(f.get("next_check", ""))}</li>'
+        for f in found)
     # Only worth mentioning when the AI summary didn't run.
     note = "Raw rule results (no summary this time). " if report.get("written_by") == "rules" else ""
-    return (f'<section class="card"><div class="head"><h2>Latest report</h2>'
-            f'<span class="meta">{escape(report.get("day", ""))} {escape(report.get("kind", ""))}</span></div>'
-            f'<p class="headline">{escape(r.get("headline", ""))}</p>'
+    count = f'{len(found)} finding{"s" if len(found) != 1 else ""}' if found else "no findings"
+    # Collapsed by default: the headline is enough at a glance, the details are one tap away.
+    return (f'<details class="card report"><summary><div class="head"><h2>Latest report</h2>'
+            f'<span class="meta">{escape(report.get("day", ""))} {escape(report.get("kind", ""))} · '
+            f'{count}</span></div>'
+            f'<p class="headline">{escape(r.get("headline", ""))}</p></summary>'
             f'{"<ul>" + findings + "</ul>" if findings else ""}'
-            f'<p class="meta">{note}Flags come from fixed rules.</p></section>')
+            f'<p class="meta">{note}Flags come from fixed rules. Each flagged metric has an issue page with '
+            'the evidence.</p></details>')
 
 
 # Sends each picked CSV straight to S3 with the signed POST fields. The S3 key
@@ -957,6 +1030,10 @@ MISFIRE_DIMENSIONS = (
     ("Engine load", (("light (under 30%)", "at light load", _num_in("load_pct", hi=30)),
                      ("medium (30-60%)", "at medium load", _num_in("load_pct", 30, 60)),
                      ("heavy (60% and up)", "at heavy load", _num_in("load_pct", lo=60)))),
+    ("Gear", (("park or neutral", "in park or neutral", lambda e: e.get("gear") is not None and e["gear"] < 1),
+              ("1st-2nd", "in 1st or 2nd", _num_in("gear", 1, 3)),
+              ("3rd-4th", "in 3rd or 4th", _num_in("gear", 3, 5)),
+              ("5th-6th", "in 5th or 6th", _num_in("gear", lo=5)))),
     ("Since engine start", (("first 2 min", "in the first 2 minutes", lambda e: e["t_s"] < 120),
                             ("2-15 min", "2-15 minutes after starting", lambda e: 120 <= e["t_s"] < 900),
                             ("after 15 min", "after 15 minutes", lambda e: e["t_s"] >= 900))),
@@ -1229,7 +1306,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
                                           param=metric.param)
 
     summary = (f'<section class="card"><div class="head"><h2>What the rules see</h2></div>'
-               f'<p class="says">{escape(says)}</p>{chart}'
+               f'<p class="says">{escape(says)}{_outside_html(current)}</p>{chart}'
                '<p class="meta">Shaded = the issue period. Numbered dashed lines = service log entries.</p>'
                f'{_info_popover(metric, title, "")}</section>')
     body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
@@ -1302,6 +1379,14 @@ input[type=file]{flex:1;min-width:0;font-size:14px}
 button{padding:8px 18px;border-radius:16px;border:0;background:var(--series);color:#fff;font-size:15px}
 button:disabled{opacity:.5}
 a{color:var(--series)}
+nav.jump{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 2px}nav.jump a{font-size:13px;padding:3px 10px;border:1px solid var(--grid);border-radius:14px;color:var(--muted);text-decoration:none}
+details.section>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+details.section>summary::-webkit-details-marker{display:none}details.section>summary h3::after{content:" ▸"}
+details.section[open]>summary h3::after{content:" ▾"}
+details.report>summary{list-style:none;cursor:pointer}details.report>summary::-webkit-details-marker{display:none}
+details.report>summary .head h2::after{content:" ▸";color:var(--muted);font-weight:400}
+details.report[open]>summary .head h2::after{content:" ▾"}
+.tempnote{color:var(--muted)}
 .issuespan{fill:var(--bad);opacity:.07}
 .issuelist{list-style:none;margin:6px 0;padding:0}.issuelist li{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:6px 0}
 .issuelist a{font-weight:600}.issuelist li{display:block}.issuelist li p{margin:2px 0}
@@ -1338,13 +1423,18 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         all_points[m.name] = pts
     starts = [t for pts in all_points.values() for t, _ in pts]
     t0 = now - timedelta(days=days) if days else (min(starts) if starts else now - timedelta(days=30))
+    if starts:  # don't spend most of a 90-day or 1-year chart on weeks before the first drive
+        t0 = max(t0, min(starts) - timedelta(days=1))
     t1 = now
 
     committed = [t for t in trips if int(t.get("summary_version", 1)) == version]
     last = max((t["start"] for t in committed), default=None)
     flagged = [b for b in base_items if b.get("status") == "flagged"]
-    overall = (f'<span class="chip bad">⚠ {len(flagged)} metric(s) flagged</span>' if flagged
-               else '<span class="chip ok">✓ Everything normal</span>')
+    has_open = any(i.get("status") == "open" for i in issues)
+    # The open-issues line says the same thing, by name and clickable: no second warning.
+    overall = ("" if flagged and has_open
+               else f'<span class="chip bad">⚠ {len(flagged)} metric{"s" if len(flagged) != 1 else ""} flagged</span>'
+               if flagged else '<span class="chip ok">✓ Everything normal</span>')
 
     nav = "".join(f'<a class="{"on" if k == range_key else ""}" href="{escape(link(r=k, v=vehicle_id))}">'
                   f'{label}</a>' for k, (label, _) in RANGES.items())
@@ -1358,8 +1448,9 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
                              units.get(m.param, ""), t0, t1, monitored, marks=marks)
                              for m in metrics) + extra + "</div>"
 
-    tiles = "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
-                    for m in bl.MONITORED)
+    tiles = (_misfire_tile(committed, days, now, base_by_metric.get(MISFIRES.name))
+             + "".join(_tile(m, all_points[m.name], base_by_metric.get(m.name), units.get(m.param, ""))
+                       for m in bl.MONITORED))
     driving_cards = "".join(
         _card(m, _driving_points(committed, m.param, days, now), None,
               {"distance_km": "km", "top_speed_kph": "km/h"}[m.param], t0, t1, False, show_trend=False,
@@ -1369,6 +1460,8 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         _card(m, _driving_points(committed, m.param, days, now, field="warmup"), None, "min", t0, t1, False,
               show_trend=False, marks=marks)
         for m in ENGINE_USE)
+    upshift_card = _card(UPSHIFT, _driving_points(committed, UPSHIFT.param, days, now, field="gears"), None,
+                         "rpm", t0, t1, False, show_trend=False, marks=marks)
     engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))
               and m.param not in TRANSMISSION_PARAMS]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
@@ -1381,17 +1474,22 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'<header><h1>DriveWise · {escape(vehicle_id)}{other}</h1>'
         f'<p class="meta">{len(committed)} trips · {last_txt} · page built {now:%b %d %H:%M} UTC</p>'
         f'{overall}</header><nav>{nav}</nav>'
+        '<nav class="jump" aria-label="Sections"><a href="#sec-engine">Engine</a><a href="#sec-transmission">'
+        'Transmission</a><a href="#sec-electrical">Electrical</a><a href="#sec-driving">Driving</a>'
+        '<a href="#sec-context">Context</a></nav>'
         f'{_issues_link(issues, link(r=range_key, v=vehicle_id, p="issues"))}'
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
         f'{_report_block(report)}'
         f'{_service_card(notes, now, link(v=vehicle_id) if upload else None, note_message, issues)}'
-        f'<h3>Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1, marks,
+        f'<h3 id="sec-engine">Engine</h3>{cards(engine, True, _misfire_card(committed, days, now, t0, t1, marks,
                                                          base_by_metric.get(MISFIRES.name)))}'
-        f'<h3>Transmission</h3>{cards(TRANSMISSION, True)}'
-        f'<h3>Electrical</h3>{cards(electrical, True)}'
-        f'<h3>Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'
-        f'<h3>Context (not judged)</h3>{cards(CONTEXT, False, _quality_card(committed, days, now))}'
+        f'<h3 id="sec-transmission">Transmission</h3>{cards(TRANSMISSION, True, upshift_card + _gear_card(committed, days, now))}'
+        f'<h3 id="sec-electrical">Electrical</h3>{cards(electrical, True)}'
+        f'<h3 id="sec-driving">Driving</h3><div class="cols">{_driving_summary(committed, days, now)}{driving_cards}</div>'
+        f'<details class="section" id="sec-context"><summary><h3>Context (not judged)</h3>'
+        '<span class="meta">oil, intake and outside temperature, recording quality</span></summary>'
+        f'{cards(CONTEXT, False, _quality_card(committed, days, now))}</details>'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
         'Dark line = trend over the trips shown (needs 10+ trips over 4+ weeks). '

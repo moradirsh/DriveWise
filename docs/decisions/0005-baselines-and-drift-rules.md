@@ -134,3 +134,16 @@ the transmission sensors, 8 with misfire counters):
 - Run against my 35 drives, everything is `ok` except misfires: cylinder 1
   misfired on 4 of the last 5 trips. That's the pattern the rule is for, not a
   false alarm, so the first report after deploying will raise it.
+
+## Update (2026-12-30): outside temperature, measured not assumed
+I considered temperature-aware normal ranges and measured first. Across 35
+drives at 13-33 °C outside, warm cruise coolant rose about 2 °C per 10 °C
+(r = 0.86) and charging voltage fell about 0.37 V per 10 °C (r = -0.79);
+long-term fuel trims barely moved (+0.75 % and +0.3 % per 10 °C, r = 0.22 and
+0.08). A correction fitted on that data would be extrapolating exactly where
+it matters (a summer above 33 °C or a cold snap below 13 °C), and some of the
+effect is time of day (the warm drives are the afternoon ones). So no rule
+changed: `add_outside_context` only records, for coolant and charging voltage,
+the latest trip's outside temperature and the range the normal was learned
+in, and says when the trip was beyond it. Revisit with a wider temperature
+spread (spring). RULES_VERSION stays 2.

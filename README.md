@@ -80,6 +80,15 @@ while it sits idle.
      above 3,000 rpm or 60% load with coolant under 60 °C). Warm-up doubles as an
      early thermostat check: on my car it takes 5-9 minutes at 13-28 °C outside, so
      a creep upward on similar days would stand out. Both are context, never judged.
+   - Gears: time in each gear and the RPM at each upshift, per trip. My upshifts sit
+     around 1,500 rpm. On similar driving, an automatic that starts shifting later
+     over months is worth a fluid check. Each misfire also records the gear, which
+     showed mine happen in every gear at low RPM, even in park, not just when lugging.
+   - Weather, measured instead of assumed: across my drives, warm coolant runs about
+     2 °C higher and charging voltage about 0.4 V lower per 10 °C outside, while fuel
+     trims barely move. So a coolant or voltage flag on a trip hotter or colder than
+     anything its normal range was learned from says so, on the page and in the
+     report. It's a fact next to the flag, not a correction: the flag still stands.
    - Transmission (judged since rules version 2): engine RPM per km/h on the highway
      (derived, so it works on every recording). That's top gear with the torque
      converter locked; on my car it sits at 17.17-17.26 on all 34 trips, so a rise of
@@ -111,7 +120,10 @@ while it sits idle.
      after swapping parts, the page says so. Each open issue's page has a "Tried
      something?" box, so I can log an attempt right where I'm looking at the problem. An Issues page keeps the full history:
      what's open, how each fix is going, and what each closed issue was resolved after.
-     The alert email links each finding straight to its issue page.
+     The alert email links each finding straight to its issue page. The Sunday digest
+     sums up the week (trips, km, open and closed issues) and warns when no drives have
+     come in for 5 days, since uploads are manual and a quiet week means nothing is
+     being checked.
    - Recording quality: each trip records how well it was logged (read interval,
      pauses, missing sensors). Measuring my 35 drives showed the long gaps were
      engine-off stops with good data on both sides, so nothing is thrown out; the page
@@ -161,7 +173,7 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 190 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 202 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

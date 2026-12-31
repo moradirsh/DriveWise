@@ -127,7 +127,7 @@ def test_page_shows_charts_status_and_latest_report():
     assert "DriveWise · mazda6" in body and "12 trips" in body
     assert "Long-term fuel trim, cruise" in body and "<svg" in body
     assert "✓ Normal" in body and "⚠ Flagged: shift" in body
-    assert "1 metric(s) flagged" in body
+    assert "1 metric flagged" in body  # no open issue in this data, so the chip stays
     assert "Normal 5.4 ± 3 %" in body
     assert "Flags come from fixed rules" in body and "Raw rule results" not in body
 
@@ -244,7 +244,7 @@ def test_trend_line_needs_enough_trips_and_weeks():
 def test_page_has_trend_line_and_tiles_linking_to_charts():
     body = call(table=FakeTable(items(n=20), page_size=100), r="all")["body"]  # 38 days of trips
     assert 'class="trend"' in body
-    assert body.count('class="tile"') == len(st.bl.MONITORED)
+    assert body.count('class="tile"') == len(st.bl.MONITORED) + 1  # + the misfire tile
     assert 'href="#m-ltft-b1-pct-warm-cruise"' in body and 'id="m-ltft-b1-pct-warm-cruise"' in body
     assert "Within normal on" in body
 
@@ -401,7 +401,8 @@ def test_transmission_card_from_derived_ratio():
 
 def test_info_opens_as_a_popover_not_an_expanding_section():
     body = call()["body"]
-    assert "<details" not in body
+    # only the report and the Context section collapse; info stays a popover
+    assert body.count("<details") == body.count('<details class="card report">') + body.count('<details class="section"')
     assert 'popovertarget="pop-m-ltft-b1-pct-warm-cruise"' in body
     assert 'id="pop-m-ltft-b1-pct-warm-cruise" popover>' in body
     assert body.count(" popover>") == body.count('class="more"')  # one panel per button
@@ -843,3 +844,50 @@ def test_driving_section_shows_warm_up_and_cold_use():
     body = call(table=FakeTable(its, page_size=100), r="all")["body"]
     assert "Warm-up time (cold starts)" in body and "Hard use while cold" in body
     assert "Median warm-up" in body and "6.0 min" in body and "Hard use cold" in body
+
+
+def test_report_is_collapsed_with_the_headline_showing():
+    body = call(s3=FakeS3(reports={REPORT_KEY: REPORT}))["body"]
+    assert '<details class="card report"><summary>' in body and "<details open" not in body
+    summary = body[body.index('<details class="card report">'):body.index("</summary>")]
+    assert "Coolant &lt;b&gt;runs&lt;/b&gt; warm" in summary and "1 finding" in summary
+    assert "<b>Coolant temperature, cruise</b>:" in body  # readable name, not coolant_temp_c@warm_cruise
+
+
+def test_misfire_tile_names_the_flagged_cylinders():
+    its = _with_misfires([(4, [4, 0, 0, 1], 0), (1, [1, 0, 0, 1], 0), (2, [2, 0, 0, 1], 0)])
+    its.append({"PK": "VEH#mazda6", "SK": "BASE#misfires#trip", "param": "misfires", "window": "trip",
+                "status": "flagged", "flags": [
+                    {"type": "repeat_cylinder", "cylinder": Decimal(1), "value": Decimal(3), "trips_checked": Decimal(3)},
+                    {"type": "repeat_cylinder", "cylinder": Decimal(4), "value": Decimal(3), "trips_checked": Decimal(3)}]})
+    body = call(table=FakeTable(its, page_size=100), r="all")["body"]
+    tile = body[body.index('<span class="tname">Misfires</span>'):][:200]
+    assert "⚠" in tile and "cyl 1/4 · 3 of 3" in tile
+
+
+def test_one_warning_when_an_issue_is_open_and_sections_are_reachable():
+    body = call(table=FakeTable(items() + [_issue()], page_size=100))["body"]
+    assert "metric flagged" not in body and "⚠ 1 open issue" in body  # not said twice
+    for sec in ("engine", "transmission", "electrical", "driving", "context"):
+        assert f'href="#sec-{sec}"' in body and f'id="sec-{sec}"' in body
+    assert '<details class="section" id="sec-context">' in body and "<details class=\"section\" id=\"sec-context\" open" not in body
+
+
+def test_gears_card_and_upshift_chart():
+    its = items()
+    for t in (i for i in its if i["SK"].startswith("TRIP#")):
+        t["gears"] = {"time_s": {"1": Decimal(100), "2": Decimal(100), "6": Decimal(200)},
+                      "upshift_rpm": {"1-2": Decimal(1300), "5-6": Decimal(1800)}, "upshifts": Decimal(40),
+                      "upshift_rpm_median": Decimal(1500)}
+    body = call(table=FakeTable(its, page_size=100), r="all")["body"]
+    assert 'id="gears"' in body and "Upshift RPM per trip" in body
+    assert "1st-2nd <b>50%</b>" in body and "6th <b>50%</b>" in body
+    assert "1→2" in body and "1,300" in body
+
+
+def test_flagged_card_mentions_a_beyond_range_outside_temperature():
+    its = items()
+    base = next(i for i in its if i["SK"] == "BASE#coolant_temp_c#warm_cruise")
+    base["outside"] = {"latest_c": Decimal(38), "learned_c": [Decimal(13), Decimal(33)], "beyond": "hotter"}
+    body = call(table=FakeTable(its, page_size=100))["body"]
+    assert "Outside 38 °C on the latest trip, hotter than any trip in the normal range (13 to 33 °C)" in body

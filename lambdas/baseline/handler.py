@@ -78,12 +78,12 @@ def run_vehicle(vehicle_id, table, now=None):
     version = max(versions)
 
     summaries = []
-    for param in sorted({m.param for m in bl.MONITORED}):
+    for param in sorted({m.param for m in bl.MONITORED} | {bl.AMBIENT.param}):  # + outside temp for context
         summaries += _query_all(table, IndexName="GSI1",
                                 KeyConditionExpression="GSI1PK = :g",
                                 ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
 
-    results = bl.evaluate_vehicle(trips, summaries, version)
+    results = bl.add_outside_context(bl.evaluate_vehicle(trips, summaries, version), trips, summaries, version)
     why = {m.name: m.why for m in bl.MONITORED} | {bl.MISFIRE_METRIC: bl.MISFIRE_WHY}
     computed_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:

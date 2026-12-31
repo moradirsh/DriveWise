@@ -70,6 +70,14 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    engine wear and to the thermostat. Charts in the Driving section, context
    only; a rule on warm-up time waits until there's a season of history to set
    a threshold from (it depends on the outside temperature).
+   **Gears** (SUMMARY_VERSION 7): "Gear (AT)" was dropped at first because
+   lock-up and RPM per km/h cover top gear. Kept now for time in gear, the RPM
+   at each upshift (approximate: gear is read about every 1.8 s) and the gear
+   at each misfire. No window stats for it: a median gear means nothing.
+   **Layout:** a misfire tile joins the overview (the tiles were all green
+   while cylinder 1 misfired), one warning line instead of two when an issue is
+   open, a section jump bar, and the report and the Context section collapse
+   with native `<details>` (still no JavaScript on the view page).
    The real risk it covers is a Car Scanner profile change silently dropping
    judged sensors.
    **Service log**: dated notes added from the upload-key page with a plain

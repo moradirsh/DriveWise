@@ -11,6 +11,7 @@ Division of labour ("rules detect, AI explains"):
     the flags, so a real problem is never silently dropped.
 """
 import json
+from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 # Severity per flag type, worst first. Fixed limits broken = get it checked;
@@ -69,6 +70,11 @@ failed. If a flag is out_of_range, say plainly that it is worth having checked.
 - Do not invent specifics: no service bulletin numbers, part numbers, recall claims or "known issues" \
 for this make unless they are well established. If unsure, stay generic.
 - Be concise: no filler, no reassurance padding, no explaining what OBD-II is.
+- Some metrics carry outside_temp: the outside temperature on the latest trip and the range of outside \
+temperatures the normal was learned from. On this car warm coolant runs about 2 C higher and charging \
+voltage about 0.4 V lower per 10 C outside. If a flagged trip was hotter or colder than anything in the \
+learned range, say the weather may explain part of it and suggest rechecking in typical weather. It is \
+still flagged: do not dismiss it.
 - In data_notes, mention metrics that do not have enough trips yet, briefly; otherwise leave it empty."""
 
 FLAG_MEANINGS = {
@@ -127,6 +133,11 @@ def prompt_payload(vehicle_id, results):
                        **{k: _num(v) for k, v in f.items() if k not in ("type", "limits")}}
                       for f in r.get("flags", [])],
         })
+        o = r.get("outside")
+        if o:
+            metrics[-1]["outside_temp"] = {"latest_trip_c": _num(o["latest_c"]),
+                                           "normal_learned_between_c": [_num(x) for x in o["learned_c"]],
+                                           "latest_beyond_learned": o.get("beyond")}
     flagged = sorted({r["metric"] for r in results if r.get("flags")})
     return {"vehicle_id": vehicle_id, "flagged_metrics": flagged, "metrics": metrics}
 
@@ -188,8 +199,21 @@ def _flag_sentence(f):
     return f"{f['type'].replace('_', ' ')}: {FLAG_MEANINGS.get(f['type'], '')}."
 
 
+def outside_note(r):
+    """One sentence when the latest trip was hotter or colder than every trip the
+    normal range was learned from (baseline.add_outside_context), else ""."""
+    o = r.get("outside") or {}
+    if not o.get("beyond"):
+        return ""
+    lo, hi = (_tidy(x) for x in o["learned_c"])
+    return (f"Outside {_tidy(o['latest_c'])} °C on the latest trip, {o['beyond']} than any trip in the "
+            f"normal range ({lo} to {hi} °C): the weather may explain part of it.")
+
+
 def _rule_finding(r):
-    return {"metric": r["metric"], "explanation": " ".join(_flag_sentence(f) for f in r["flags"]),
+    note = outside_note(r)
+    return {"metric": r["metric"],
+            "explanation": " ".join([_flag_sentence(f) for f in r["flags"]] + ([note] if note else [])),
             "likely_causes": [], "next_check": "See what the metric means on the stats page (What is this?)."}
 
 
@@ -205,12 +229,74 @@ def fallback_report(results, reason):
             "data_notes": f"Automatic explanation unavailable ({reason}); these are the raw rule results."}
 
 
-def render_email(vehicle_id, report, level, kind, day, stats_link=None):
+# Readable names for the email (the page has its own, fuller set in stats.TITLES).
+NAMES = {
+    "ltft_b1_pct@warm_cruise": "Long-term fuel trim, cruise",
+    "ltft_b1_pct@warm_highway": "Long-term fuel trim, highway",
+    "ltft_b1_pct@warm_idle": "Long-term fuel trim, idle",
+    "coolant_temp_c@warm_cruise": "Coolant temperature, cruise",
+    "ctrl_module_v@all": "Charging voltage",
+    "battery_resistance_mohm@all": "Battery internal resistance",
+    "battery_soc_pct@all": "Battery state of charge",
+    "rpm_per_kph@warm_highway": "RPM per km/h, highway",
+    "lockup_pct@warm_cruise": "Torque converter lock-up, cruise",
+    "atf_temp_c@warm_cruise": "Transmission fluid temperature",
+    "misfires@trip": "Misfires",
+}
+NO_UPLOAD_DAYS = 5   # no drives for this long: nothing is being checked, so say so
+WEEK_DAYS = 7
+
+
+def issue_name(issue):
+    cyl = sorted({int(f["cylinder"]) for f in issue.get("flags", []) if f.get("cylinder") is not None})
+    if issue["metric"] == "misfires@trip" and cyl:
+        return f"Cylinder {' and '.join(str(c) for c in cyl)} misfires"
+    return NAMES.get(issue["metric"], issue["metric"])
+
+
+def _when(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def week_summary(trips, issues, now):
+    """The digest's "this week": trips and km in the last WEEK_DAYS, the last
+    drive, open issues and ones closed this week. Pure; numbers only from storage."""
+    week = [t for t in trips if _when(t["start"]) >= now - timedelta(days=WEEK_DAYS)]
+    last = max((t["start"] for t in trips), default=None)
+    return {
+        "trips": len(week),
+        "km": round(sum(float((t.get("driving") or {}).get("distance_km", 0)) for t in week)),
+        "last_drive": last,
+        "days_since_last": (now - _when(last)).days if last else None,
+        "open": [{"name": issue_name(i), "since": i["since"]}
+                 for i in sorted(issues, key=lambda i: i["opened"]) if i.get("status") == "open"],
+        "closed": [{"name": issue_name(i), "closed": i["closed"]} for i in issues
+                   if i.get("status") == "closed" and i.get("closed")
+                   and _when(i["closed"]) >= now - timedelta(days=WEEK_DAYS)],
+    }
+
+
+def _week_lines(w):
+    lines = []
+    if w["last_drive"] is None or w["days_since_last"] >= NO_UPLOAD_DAYS:
+        since = f"since {_when(w['last_drive']):%b %d} ({w['days_since_last']} days)" if w["last_drive"] else "yet"
+        lines += [f"No drives uploaded {since}, so nothing is being checked. Upload your recent drives.", ""]
+    lines.append(f"This week: {w['trips']} trip{'s' if w['trips'] != 1 else ''}, {w['km']:,} km.")
+    if w["open"]:
+        lines.append("Open issues: " + "; ".join(f"{o['name']} (since {_when(o['since']):%b %d})" for o in w["open"]))
+    else:
+        lines.append("No open issues.")
+    if w["closed"]:
+        lines.append("Closed this week: " + "; ".join(c["name"] for c in w["closed"]))
+    return lines + [""]
+
+
+def render_email(vehicle_id, report, level, kind, day, stats_link=None, week=None):
     title = {"get_it_checked": "worth getting checked", "keep_an_eye": "keep an eye on",
              "info": "one odd trip", "all_good": "all normal"}[level]
-    lines = [report["headline"], ""]
+    lines = [report["headline"], ""] + (_week_lines(week) if week else [])
     for f in report["findings"]:
-        lines += [f"- {f['metric']}", f"  {f['explanation']}"]
+        lines += [f"- {NAMES.get(f['metric'], f['metric'])}", f"  {f['explanation']}"]
         if f.get("likely_causes"):
             lines.append("  Likely causes: " + "; ".join(f["likely_causes"]))
         lines.append(f"  Next check: {f['next_check']}")

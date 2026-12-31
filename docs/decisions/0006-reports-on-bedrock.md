@@ -29,13 +29,20 @@ ReportFn --> Claude Opus 5.5 (Bedrock, bedrock-runtime, US cross-region inferenc
    previous run, and every Sunday as a digest. The previous run's flags are
    stored in `REPORT#state`. A flag that persists night after night is
    reported once. If it clears and later comes back, it is reported again.
+   The Sunday digest also sums up the week from stored data (trips, km, open
+   issues, issues closed that week) and, if no drive has come in for 5 days,
+   says so first: uploads are manual, and silence would otherwise look like
+   "all normal".
 2. **Severity is decided by code, not by the model.** `out_of_range` means
    "get it checked", `shift` or `trend` means "keep an eye on", and
    `unusual_trip` is "info". It goes in the subject line.
 3. **What Claude sees.** Only the rule results: each metric's description,
    normal value, threshold, recent values and flags. It never sees raw
    readings or S3 keys. When nothing is flagged, Claude is not called; the
-   digest says "all normal" for free.
+   digest says "all normal" for free. Coolant and charging voltage results
+   also carry the outside temperature of the latest trip and the range the
+   normal was learned in (baseline.add_outside_context), so the explanation
+   can say when the weather may be part of it. The flag still stands.
 4. **Constrained output.** The answer must be JSON matching a schema:
    headline, a list of findings (metric, explanation, likely causes, next
    check), and data notes. `validate()` then keeps only findings for

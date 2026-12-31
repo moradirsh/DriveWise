@@ -337,3 +337,32 @@ def update_issues(results, open_issues, now_iso):
         if metric not in by_metric:  # metric no longer monitored: nothing will ever close it
             changed.append({**issue, "status": "closed", "closed": now_iso})
     return changed
+
+
+# Outside temperature context. Measured on this car (35 trips, 13-33 °C outside):
+# warm cruise coolant rises about 2 °C and charging voltage drops about 0.37 V per
+# 10 °C outside; fuel trims barely move. So for these two the result says whether
+# the latest trip was hotter or colder than every trip the normal range was
+# learned from. A fact for the page and the report to mention, never a correction:
+# it changes no status or flag.
+TEMP_SENSITIVE = ("coolant_temp_c", "ctrl_module_v")
+AMBIENT = Metric("ambient_temp_c", "all", floor=0)
+
+
+def add_outside_context(results, trips, summaries, version):
+    """Adds "outside" to temperature-sensitive results that have a baseline:
+    {"latest_c", "learned_c": [lowest, highest], "beyond": "hotter" | "colder" | None}.
+    learned_c covers the trips in the baseline's from..to span. Changes results in place."""
+    ambient = dict(trip_points(trips, summaries, AMBIENT, version))
+    for r in results:
+        b, latest = r.get("baseline"), r.get("latest")
+        if r.get("param") not in TEMP_SENSITIVE or not b or not latest:
+            continue
+        learned = [v for t, v in ambient.items() if b["from"] <= t <= b["to"]]
+        now_c = ambient.get(latest["start"])
+        if not learned or now_c is None:
+            continue
+        lo, hi = min(learned), max(learned)
+        r["outside"] = {"latest_c": round(now_c, 1), "learned_c": [round(lo, 1), round(hi, 1)],
+                        "beyond": "hotter" if now_c > hi else "colder" if now_c < lo else None}
+    return results

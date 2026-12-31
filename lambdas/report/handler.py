@@ -8,7 +8,9 @@ call Claude even when nothing is flagged (to test the model path).
 
   1. Load the vehicle's BASE# results (what the rules decided).
   2. Report if new flags appeared since the previous run, or if it is the
-     weekly digest day (Sunday UTC). Otherwise stop: no "all ok" spam.
+     weekly digest day (Sunday UTC). Otherwise stop: no "all ok" spam. The
+     digest also sums up the week from TRIP#/ISSUE# items (report.week_summary)
+     and warns first when no drive has come in for NO_UPLOAD_DAYS.
   3. Severity comes from the flag types (report.severity), not from Claude.
   4. If anything is flagged, Claude Opus 5.5 writes the explanation as JSON
      in a fixed schema; report.validate() drops anything about unflagged
@@ -128,6 +130,17 @@ def stats_link(vehicle_id, ssm=None):
     return f"{url}?{urlencode({'k': key, 'v': vehicle_id})}"
 
 
+def _query_all(table, pk, prefix):
+    items, kw = [], {"KeyConditionExpression": "PK = :pk AND begins_with(SK, :p)",
+                     "ExpressionAttributeValues": {":pk": pk, ":p": prefix}}
+    while True:
+        page = table.query(**kw)
+        items += page.get("Items", [])
+        if "LastEvaluatedKey" not in page:
+            return items
+        kw["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def _event_time(event, now):
     if now:
         return now
@@ -171,13 +184,17 @@ def handler(event, context=None, table=None, s3=None, sns=None, claude=None, now
 
         day = when.strftime("%Y-%m-%d")
         kind = "digest" if digest else "alert"
+        week = None
+        if digest:  # the weekly digest also summarises the week (and warns if no drives came in)
+            week = rp.week_summary(_query_all(table, pk, "TRIP#"), _query_all(table, pk, "ISSUE#"), when)
         subject, body = rp.render_email(vehicle_id, report, level, kind, day,
-                                        stats_link(vehicle_id, ssm))
+                                        stats_link(vehicle_id, ssm), week)
         key = f"reports/vehicle_id={vehicle_id}/{day}_{kind}.json"
         s3.put_object(Bucket=os.environ["REPORT_BUCKET"], Key=key, ContentType="application/json",
                       Body=json.dumps({"vehicle": vehicle_id, "day": day, "kind": kind,
                                        "level": level, "written_by": written_by,
-                                       "signature": signature, "report": report}, indent=1))
+                                       "signature": signature, "report": report,
+                                       **({"week": week} if week else {})}, indent=1, default=str))
         sns.publish(TopicArn=os.environ["REPORT_TOPIC_ARN"], Subject=subject, Message=body)
         out.update({"status": "sent", "level": level, "written_by": written_by, "s3_key": key})
     else:

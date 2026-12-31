@@ -79,7 +79,7 @@ def test_real_sample_has_all_allowlisted_sensors():
     res = parse_car_scanner_csv(SAMPLE)
     canonical = {r["parameter"] for r in res["readings"]}
     # transmission and misfire sensors were added to the logged set on 2026-12-16, after this sample
-    later = {e[0] for e in ALLOWLIST.values() if e[0] in ("atf_temp_c", "lockup_pct") or e[0].startswith("misfire_")}
+    later = {e[0] for e in ALLOWLIST.values() if e[0] in ("atf_temp_c", "lockup_pct", "gear") or e[0].startswith("misfire_")}
     assert canonical == {entry[0] for entry in ALLOWLIST.values()} - later
     coolant = [r["value"] for r in res["readings"] if r["parameter"] == "coolant_temp_c"]
     assert 80 < min(coolant) and max(coolant) < 95
@@ -107,4 +107,4 @@ def test_transmission_and_misfire_readings(tmp_path):
     assert got[0] == ("atf_temp_c", pytest.approx(90.0))
     assert got[1:3] == [("lockup_pct", 100), ("lockup_pct", 0)]  # 0/1 flag -> % so a window mean = share locked
     assert ("misfire_emission_total", 4) in got and ("misfire_catalyst_cyl1", 5) in got
-    assert out["dropped"] == {"Gear (AT)": 1}
+    assert ("gear", 6) in got and not out["dropped"]  # gear kept since SUMMARY_VERSION 7

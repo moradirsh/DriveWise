@@ -89,6 +89,7 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
         misfires = ts.misfire_stats(readings)
         quality = ts.recording_quality(readings)
         warmup = ts.warmup_stats(readings)
+        gears = ts.gear_stats(readings)
         with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
             for param, s in summary.items():
                 bw.put_item(Item=to_ddb({
@@ -110,6 +111,7 @@ def ingest_object(bucket, key, s3=None, table=None, tmp_dir="/tmp"):
                     "summary_version": version,
                     **({"driving": driving} if driving else {}),
                     **({"warmup": warmup} if warmup else {}),
+                    **({"gears": gears} if gears else {}),
                     **({"misfires": misfires} if misfires else {}),
                     "quality": quality,
                 }),

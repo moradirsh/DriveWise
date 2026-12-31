@@ -305,3 +305,54 @@ def test_fallback_findings_read_as_sentences():
     assert text[1] == "Latest trip 107, outside the limit (≤ 105)."
     assert text[2] == "Cylinder 1 misfired on 4 of the last 5 trips (9 misfires)."
     assert text[3].startswith("shift: 2 or more of the last 3 trips")
+
+
+def test_outside_temperature_reaches_the_model_and_the_rule_text():
+    from lambdas.report import report as rpt
+    r = result("coolant_temp_c@warm_cruise", ["unusual_trip"])
+    r["outside"] = {"latest_c": 38, "learned_c": [13, 33], "beyond": "hotter"}
+    m = rpt.prompt_payload("car", [r])["metrics"][0]
+    assert m["outside_temp"] == {"latest_trip_c": 38, "normal_learned_between_c": [13, 33],
+                                 "latest_beyond_learned": "hotter"}
+    assert "outside_temp" in rpt.SYSTEM_PROMPT and "do not dismiss it" in rpt.SYSTEM_PROMPT
+    text = rpt.fallback_report([r], "test")["findings"][0]["explanation"]
+    assert "Outside 38 °C on the latest trip, hotter than any trip in the normal range (13 to 33 °C)" in text
+    assert "outside_temp" not in rpt.prompt_payload("car", [result("ltft_b1_pct@warm_cruise", ["shift"])])["metrics"][0]
+
+
+def _trip(day, km=20.0):
+    return {"PK": "VEH#car", "SK": f"TRIP#2026-11-{day:02d}T18:00:00Z#t{day}", "start": f"2026-11-{day:02d}T18:00:00Z",
+            "driving": {"distance_km": km}}
+
+
+def _iss(metric, status, since, closed=None, flags=()):
+    i = {"PK": "VEH#car", "SK": f"ISSUE#{metric}#{since}", "metric": metric, "status": status,
+         "opened": since, "since": since, "flags": list(flags)}
+    if closed:
+        i["closed"] = closed
+    return i
+
+
+def test_digest_summarises_the_week():
+    items = OK + [_trip(24), _trip(26, 30.4), _trip(28, 12.0),
+                  _iss("misfires@trip", "open", "2026-11-20T11:00:00Z", flags=[{"cylinder": 1}]),
+                  _iss("ltft_b1_pct@warm_idle", "closed", "2026-11-10T11:00:00Z", "2026-11-27T11:00:00Z"),
+                  _iss("ctrl_module_v@all", "closed", "2026-10-01T11:00:00Z", "2026-10-05T11:00:00Z")]
+    out, _, s3, sns = run(items, now=SUNDAY)  # Sunday Nov 29: the 24th, 26th and 28th are in the last 7 days
+    body = str(sns)
+    assert out["status"] == "sent" and "This week: 3 trips, 62 km." in body
+    assert "Open issues: Cylinder 1 misfires (since Nov 20)" in body
+    assert "Closed this week: Long-term fuel trim, idle" in body and "Charging voltage" not in body
+    assert "No drives uploaded" not in body
+    assert json.loads(s3[0]["Body"])["week"]["trips"] == 3
+
+
+def test_digest_warns_when_no_drives_came_in():
+    out, _, _, sns = run(OK + [_trip(20)], now=SUNDAY)
+    assert "No drives uploaded since Nov 20 (8 days), so nothing is being checked." in str(sns)
+
+
+def test_alerts_have_no_week_block_and_name_metrics_readably():
+    out, _, _, sns = run(SHIFT, state=[])  # Monday alert
+    body = str(sns)
+    assert "This week:" not in body and "- Long-term fuel trim, cruise" in body

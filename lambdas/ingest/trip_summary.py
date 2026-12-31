@@ -28,9 +28,9 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 6  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
+SUMMARY_VERSION = 7  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
                      # + rpm_per_kph; 4: + recording quality on TRIP; 5: + misfire events;
-                     # 6: + warm-up and cold engine use on TRIP
+                     # 6: + warm-up and cold engine use on TRIP; 7: + gears on TRIP, gear on misfire events
 
 # Recording quality. Sensors the baseline rules judge (keep in step with
 # baseline.MONITORED; a test checks it) plus the context they need. A recording
@@ -45,6 +45,7 @@ SLOW_INTERVAL_S = 4.0  # typical gap between speed readings above this = slow lo
 # count mean nothing, so summarize_trip skips them and misfire_stats() turns
 # them into one total per trip.
 COUNTER_PREFIX = "misfire_"
+NO_WINDOW_PARAMS = ("gear",)  # summarized per trip by gear_stats instead
 CYLINDERS = 4
 
 # Derived parameter rpm_per_kph = engine rpm / vehicle speed. Fixed for each gear
@@ -88,7 +89,7 @@ def _stats(values):
 def summarize_trip(readings):
     by_param, units = {}, {}
     for r in readings:
-        if r["value"] is None or r["parameter"].startswith(COUNTER_PREFIX):
+        if r["value"] is None or r["parameter"].startswith(COUNTER_PREFIX) or r["parameter"] in NO_WINDOW_PARAMS:
             continue
         by_param.setdefault(r["parameter"], []).append((r["timestamp_ms"], r["value"]))
         units[r["parameter"]] = r["unit"]
@@ -207,7 +208,7 @@ def _driving_state(speed, t_ms):
 
 
 def misfire_events(readings):
-    """[{"t_s", "cyl", "n", "coolant_c", "rpm", "speed_kph", "load_pct", "state"}], oldest first.
+    """[{"t_s", "cyl", "n", "coolant_c", "rpm", "speed_kph", "load_pct", "gear", "state"}], oldest first.
 
     One event per increase of a cylinder's emission-failure counter (a drop is an
     engine restart: the new value counts, as in _counter_total). t_s is seconds
@@ -223,7 +224,7 @@ def misfire_events(readings):
             series.setdefault(r["parameter"], []).append((r["timestamp_ms"], r["value"]))
     speed = _Series(series.get("speed_kph", []))
     ctx = {name: _Series(series.get(param, [])) for name, param in
-           (("coolant_c", "coolant_temp_c"), ("rpm", "rpm"), ("load_pct", "engine_load_pct"))}
+           (("coolant_c", "coolant_temp_c"), ("rpm", "rpm"), ("load_pct", "engine_load_pct"), ("gear", "gear"))}
     events = []
     for cyl in range(1, CYLINDERS + 1):
         prev = 0
@@ -366,4 +367,41 @@ def warmup_stats(readings):
         if v >= HARD_RPM or (l is not None and l[1] >= HARD_LOAD_PCT):
             hard_s += dt
     out.update(cold_min=round(cold_s / 60, 1), cold_hard_min=round(hard_s / 60, 1))
+    return out
+
+
+# Gears (automatic, 1-6). Read about every 1.8 s, so a shift point is the RPM at
+# the last reading before the gear number goes up: approximate, fine for trends
+# over weeks, too coarse to time one shift or see a slipping one.
+GEARS = range(1, 7)
+SHIFT_MAX_DT_S = 4.0   # readings further apart than this don't count as one shift
+
+
+def gear_stats(readings):
+    """{"time_s": {"1": s, ...}, "upshift_rpm": {"1-2": median rpm, ...},
+    "upshifts": n, "upshift_rpm_median": rpm} or None without gear data.
+    time_s is the gap after each gear reading (gaps over MAX_GAP_S skipped).
+    Upshifts are one gear up between readings at most SHIFT_MAX_DT_S apart; the
+    RPM is the last reading at or before the old gear's last reading."""
+    gears = sorted((r["timestamp_ms"], int(r["value"])) for r in readings
+                   if r["parameter"] == "gear" and r["value"] is not None and int(r["value"]) in GEARS)
+    if len(gears) < 2:
+        return None
+    rpm = _Series([(r["timestamp_ms"], r["value"]) for r in readings if r["parameter"] == "rpm"
+                   and r["value"] is not None and 0 <= r["value"] <= MAX_PLAUSIBLE_RPM])
+    time_s, shifts = {}, {}
+    for (t, g), (t_next, g_next) in zip(gears, gears[1:]):
+        dt = (t_next - t) / 1000
+        if 0 < dt <= MAX_GAP_S:
+            time_s[str(g)] = time_s.get(str(g), 0) + dt
+        if g_next == g + 1 and dt <= SHIFT_MAX_DT_S:
+            hit = rpm.asof(t)
+            if hit is not None and hit[1] > 0:
+                shifts.setdefault(f"{g}-{g_next}", []).append(hit[1])
+    every = [v for vs in shifts.values() for v in vs]
+    out = {"time_s": {k: round(v) for k, v in sorted(time_s.items())},
+           "upshift_rpm": {k: round(median(v)) for k, v in sorted(shifts.items())},
+           "upshifts": len(every)}
+    if every:
+        out["upshift_rpm_median"] = round(median(every))
     return out

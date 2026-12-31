@@ -56,6 +56,9 @@ ALLOWLIST = {
     "ATF temperature": ("atf_temp_c", F, "degC", lambda v: (v - 32) / 1.8),
     # Torque converter lock-up clutch, 0/1 -> 0/100 so a window's mean is "% of time locked".
     "Lock Up": ("lockup_pct", ("",), "%", lambda v: v * 100),
+    # Gear the automatic is in (1-6). Used for shift points and time in gear
+    # (trip_summary.gear_stats), not window stats: a median gear means nothing.
+    "Gear (AT)": ("gear", ("",), "gear", lambda v: v),
     # Misfire counters: running counts since engine start ("during this trip"),
     # so trip_summary turns them into per-trip totals instead of window stats.
     "Emission failure misfires Total during this trip": ("misfire_emission_total", ("",), "count", lambda v: v),
@@ -65,8 +68,7 @@ ALLOWLIST = {
     **{f"Catalyst damaging Misfires Cyl.{n}": (f"misfire_catalyst_cyl{n}", ("",), "count", lambda v: v)
        for n in range(1, 5)},
 }
-# Not kept: "Gear (AT)" (lock-up and rpm_per_kph already cover what it would
-# show) and the app's own estimates such as "Distance to empty".
+# Not kept: the app's own estimates such as "Distance to empty".
 
 
 def parse_car_scanner_csv(path, start_date=None, tz="America/Los_Angeles"):

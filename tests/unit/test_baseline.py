@@ -235,3 +235,23 @@ def test_issue_for_a_metric_no_longer_monitored_is_closed():
     [i] = b.update_issues([_res("flagged", [SHIFT])], {}, "2026-12-20T11:00:00Z")
     [j] = b.update_issues([], {i["metric"]: i}, "2026-12-21T11:00:00Z")
     assert j["status"] == "closed"
+
+
+# --- outside temperature context ---
+
+def test_outside_context_says_when_the_latest_trip_was_beyond_the_learned_temperatures():
+    trips = [{"trip_id": f"t{i}", "start": f"2026-12-{i + 1:02d}T18:00:00Z", "summary_version": 5} for i in range(4)]
+    temps = [15, 20, 25, 38]  # the last trip is a hot day
+    sums = [{"trip_id": t["trip_id"], "parameter": "ambient_temp_c", "summary_version": 5,
+             "windows": {"all": {"count": 100, "median": c}}} for t, c in zip(trips, temps)]
+    base = {"from": trips[0]["start"], "to": trips[2]["start"], "median": 88, "threshold": 4}
+    results = [{"metric": "coolant_temp_c@warm_cruise", "param": "coolant_temp_c", "baseline": base,
+                "latest": {"start": trips[3]["start"], "value": 93}},
+               {"metric": "ltft_b1_pct@warm_cruise", "param": "ltft_b1_pct", "baseline": base,
+                "latest": {"start": trips[3]["start"], "value": 6}}]
+    b.add_outside_context(results, trips, sums, 5)
+    assert results[0]["outside"] == {"latest_c": 38, "learned_c": [15, 25], "beyond": "hotter"}
+    assert "outside" not in results[1]  # fuel trims barely move with the weather: no note
+    results[0]["latest"]["start"] = trips[1]["start"]
+    b.add_outside_context(results, trips, sums, 5)
+    assert results[0]["outside"]["beyond"] is None

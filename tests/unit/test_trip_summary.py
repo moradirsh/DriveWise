@@ -241,3 +241,26 @@ def test_hard_use_while_cold_counts_high_rpm_or_load():
     assert warmup_stats(_warming(6, rpm=3500))["cold_hard_min"] > 2.9
     assert warmup_stats(_warming(6, load=70))["cold_hard_min"] > 2.9
     assert warmup_stats([r(0, "rpm", 800)]) is None  # no coolant data
+
+
+# --- gears ---
+
+from lambdas.ingest.trip_summary import gear_stats, misfire_events, summarize_trip as _summ
+
+
+def test_gear_time_and_upshift_rpm():
+    rs = []
+    for t, g, rpm in ((0, 1, 1500), (2, 1, 1800), (4, 2, 1300), (6, 2, 1600), (8, 3, 1400), (20, 3, 1500), (22, 2, 1200)):
+        rs += [r(t, "gear", g), r(t, "rpm", rpm)]
+    g = gear_stats(rs)
+    assert g["time_s"] == {"1": 4, "2": 4, "3": 2}  # the 12 s gap after 3rd is a dropout, not counted
+    assert g["upshift_rpm"] == {"1-2": 1800, "2-3": 1600} and g["upshifts"] == 2  # a downshift isn't one
+    assert g["upshift_rpm_median"] == 1700
+    assert gear_stats([r(0, "rpm", 900)]) is None
+    assert "gear" not in _summ(rs)  # no window stats for gear
+
+
+def test_misfire_events_record_the_gear():
+    rs = [r(0, "gear", 5), r(0, "rpm", 1400), r(0, "misfire_emission_cyl1", 0), r(3, "misfire_emission_cyl1", 1)]
+    [e] = misfire_events(rs)
+    assert e["gear"] == 5 and e["cyl"] == 1
