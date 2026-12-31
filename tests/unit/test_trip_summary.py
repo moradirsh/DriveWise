@@ -205,3 +205,39 @@ def test_misfire_stats_carries_events_only_when_there_were_any():
     from lambdas.ingest.trip_summary import misfire_stats
     assert "events" not in misfire_stats(_counter("misfire_emission_cyl1", 0, 0, 0))
     assert len(misfire_stats(_counter("misfire_emission_cyl1", 0, 1, 1))["events"]) == 1
+
+
+# --- warm-up and cold engine use ---
+
+from lambdas.ingest.trip_summary import warmup_stats
+
+
+def _warming(minutes_to_80, rpm=2000, load=30, start_c=20):
+    """Coolant rising linearly from start_c to 90 °C, readings every 2 s."""
+    out, total = [], int(minutes_to_80 * 60 * 1.5)
+    for t in range(0, total, 2):
+        c = min(90.0, start_c + (80 - start_c) * t / (minutes_to_80 * 60))
+        out += [r(t, "coolant_temp_c", c), r(t, "rpm", rpm), r(t, "engine_load_pct", load)]
+    return out
+
+
+def test_warm_up_is_timed_on_cold_starts():
+    w = warmup_stats(_warming(6))
+    assert w["start_c"] == 20 and 5.9 <= w["warm_min"] <= 6.1
+    assert w["cold_hard_min"] == 0 and 3.9 < w["cold_min"] < 4.1  # 20 -> 60 °C is 2/3 of the way to 80
+
+
+def test_warm_restart_has_no_warm_up_time():
+    w = warmup_stats(_warming(6, start_c=70))
+    assert "warm_min" not in w and "never_warm" not in w and w["cold_min"] == 0
+
+
+def test_cold_start_that_never_warms():
+    readings = [x for x in _warming(20) if x["timestamp_ms"] < 5 * 60_000]
+    assert warmup_stats(readings)["never_warm"] is True
+
+
+def test_hard_use_while_cold_counts_high_rpm_or_load():
+    assert warmup_stats(_warming(6, rpm=3500))["cold_hard_min"] > 2.9
+    assert warmup_stats(_warming(6, load=70))["cold_hard_min"] > 2.9
+    assert warmup_stats([r(0, "rpm", 800)]) is None  # no coolant data

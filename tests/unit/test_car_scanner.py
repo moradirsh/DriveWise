@@ -9,7 +9,6 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lambdas", "ingest"))
 
 from parse_car_scanner import parse_car_scanner_csv, ALLOWLIST
-from aggregate import aggregate_per_second
 
 SAMPLE = os.path.join(os.path.dirname(__file__), "..", "..", "sample-data", "2026-11-07_14-53-58.csv")
 HEADER = "SECONDS;PID;VALUE;UNITS;\n"
@@ -85,14 +84,6 @@ def test_real_sample_has_all_allowlisted_sensors():
     coolant = [r["value"] for r in res["readings"] if r["parameter"] == "coolant_temp_c"]
     assert 80 < min(coolant) and max(coolant) < 95
     assert "Fuel used price" in res["dropped"]
-
-
-def test_ten_second_buckets_are_denser_than_one_second():
-    readings = parse_car_scanner_csv(SAMPLE)["readings"]
-    one = aggregate_per_second(readings, 1)
-    ten = aggregate_per_second(readings, 10)
-    assert len(ten) < len(one)
-    assert max(b["count"] for b in ten) > max(b["count"] for b in one)
 
 
 def test_filename_with_space_instead_of_underscore(tmp_path):

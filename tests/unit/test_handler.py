@@ -60,6 +60,8 @@ def test_ingest_writes_summaries_and_trip(tmp_path):
     assert d["distance_km"] > 0 and d["top_speed_kph"] > 0 and set(d["time_s"]) == {
         "stopped", "city", "road", "highway"}
     assert "misfires" not in trip  # this sample was logged without the misfire sensors
+    w = trip["warmup"]  # the sample starts warm (80-95 °C): no warm-up time, nothing cold
+    assert w["start_c"] > 80 and "warm_min" not in w and w["cold_min"] == 0
 
 
 def test_trip_gets_misfire_totals_when_logged(tmp_path):

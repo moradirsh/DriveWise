@@ -817,3 +817,29 @@ def test_tried_something_saves_a_fix_and_returns_to_the_issue(upload_env):
     assert json.loads(body)["fixes"] == ["misfires@trip"]
     odd = post(s3, "action=add&date=2026-12-06&note=x&issue=https%3A%2F%2Fevil")  # unknown: back to the log
     assert odd["headers"]["Location"].endswith("#service") and "evil" not in odd["headers"]["Location"]
+
+
+def test_issue_evidence_shows_outside_temperature_and_speed():
+    its = items() + [_issue()]
+    trips = [i for i in its if i["SK"].startswith("TRIP#")]
+    for t in trips:
+        t["driving"] = {"avg_moving_kph": Decimal("63.4")}
+    sums = [i for i in its if "GSI1PK" in i]
+    sums.append({"trip_id": trips[-1]["trip_id"], "parameter": "ambient_temp_c", "unit": "degC",
+                 "start": trips[-1]["start"], "summary_version": trips[-1].get("summary_version", 1),
+                 "windows": {"all": {"count": Decimal(100), "median": Decimal("-3")}}})
+    page = st.build_issue_page("mazda6", _issue(), trips, sums, [], None, NOW)
+    assert "<th>Outside</th><th>km/h</th>" in page
+    assert "<td>-3 °C</td><td>63</td>" in page
+
+
+def test_driving_section_shows_warm_up_and_cold_use():
+    its = items()
+    trips = [i for i in its if i["SK"].startswith("TRIP#")]
+    for n, t in enumerate(trips):
+        t["driving"] = {"distance_km": Decimal(10), "duration_s": Decimal(1200), "top_speed_kph": Decimal(90)}
+        t["warmup"] = {"start_c": Decimal(10), "warm_min": Decimal(5 + n % 3), "cold_min": Decimal(3),
+                       "cold_hard_min": Decimal("0.5")}
+    body = call(table=FakeTable(its, page_size=100), r="all")["body"]
+    assert "Warm-up time (cold starts)" in body and "Hard use while cold" in body
+    assert "Median warm-up" in body and "6.0 min" in body and "Hard use cold" in body

@@ -5,7 +5,7 @@ what "normal" looks like for *my* car, catches slow drift (fuel trims, coolant,
 battery) before it turns into a repair, and emails me a plain-English health
 report written by Claude.
 
-> **Status:** It's deployed and running on my own car (a 2016 Mazda 6) with 17 real
+> **Status:** It's deployed and running on my own car (a 2016 Mazda 6) with 53 real
 > drives so far. Ingest, baselines, drift detection, reports and the dashboard are all
 > live, plus a private stats page I open from my phone's home screen. The reports use Claude through Anthropic's API. I built them for Amazon
 > Bedrock first, but AWS wouldn't enable Claude on my account, so I made the
@@ -75,6 +75,11 @@ while it sits idle.
    sentence per chart ("within normal on 15 of 17 trips, holding level"). A strip
    of tiles at the top shows every metric at a glance, and a driving section shows
    distance, time by speed, top speeds and short trips.
+   - Driving that affects the engine, not a driving score: warm-up time on cold
+     starts (minutes until coolant reaches 80 °C) and hard use while cold (minutes
+     above 3,000 rpm or 60% load with coolant under 60 °C). Warm-up doubles as an
+     early thermostat check: on my car it takes 5-9 minutes at 13-28 °C outside, so
+     a creep upward on similar days would stand out. Both are context, never judged.
    - Transmission (judged since rules version 2): engine RPM per km/h on the highway
      (derived, so it works on every recording). That's top gear with the torque
      converter locked; on my car it sits at 17.17-17.26 on all 34 trips, so a rise of
@@ -126,12 +131,25 @@ while it sits idle.
    one dashboard that tells me at a glance whether everything ran.
 
 ## Results so far
-- **I've ingested 17 real drives** (50-116 minutes each, November 2026). When I
-  changed the summary format, I re-summarized all of them with one command
-  (`reprocess.sh`), and 17 of 17 came back clean.
-- **My car currently looks healthy, and the system agrees.** Every monitored
-  metric is `ok`. Long-term fuel trim sits around +5 to +6%, inside the usual
-  ±10% rule of thumb.
+- **I've ingested 53 real drives** (November 9 to December 30, 2026). When I
+  change the summary format, one command (`reprocess.sh`) re-summarizes every
+  drive from the raw CSVs kept in S3.
+- **It caught a real fault on my car.** After I added per-cylinder misfire
+  counters in mid-December, the misfire rule flagged cylinder 1: it misfired on
+  15 of 19 trips (33 misfires), and on every one of the last 5. The check engine
+  light never came on; the counts are below what the car's own computer alerts
+  on. Cylinder 4 is the second worst (10 of 19 trips), which matters for the
+  diagnosis: two cylinders point less toward one bad coil and more toward
+  something they share, like plugs, fuelling or an air leak. The issue page
+  showed most misfires happen at light load and low RPM, cold or warm.
+- **Next: proving the fix.** I'm swapping the cylinder 1 and 2 coils and logging
+  it as a fix attempt. If the misfire follows the coil to cylinder 2, it's the
+  coil; if it stays put, I move on to the plugs. The page verifies a fix only
+  after 5 clean trips in a row, so I'll know from the data, not from a feeling.
+- **One odd trip stays one odd trip.** A drive in late December came in with
+  coolant well below normal. The rules flagged it as a single unusual trip (the
+  lowest severity), the next drives were back at 85-89 °C, and the issue clears
+  on its own instead of becoming an alarm.
 - **No false alarms on synthetic data:** 0 in 200 runs of 90 steady trips. When I
   fed it a step shift, a single odd trip, or a slow drift (+4% over 60 days), it
   raised the right flag each time ([tests](tests/unit/test_baseline.py)).
@@ -143,7 +161,7 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 186 unit tests (parsers, summaries, ingest, baseline, report with a
+- **Tests:** 190 unit tests (parsers, summaries, ingest, baseline, report with a
   fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 

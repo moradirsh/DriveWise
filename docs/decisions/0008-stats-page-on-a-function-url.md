@@ -62,6 +62,14 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
    baselines, but across 35 real drives the long gaps (up to 28 min) were
    engine-off stops with good data on both sides, and distance/time already
    skip gaps. So it's informational: a card lists recordings worth a look.
+   **Warm-up and cold engine use** (SUMMARY_VERSION 6): each TRIP gets the
+   minutes to reach 80 °C coolant on cold starts (under 50 °C at the start;
+   warm restarts say nothing about the thermostat) and the minutes at 3,000+
+   rpm or 60%+ load while coolant is under 60 °C. I chose these over a driving
+   score: a score's weights would be invented, while these two tie driving to
+   engine wear and to the thermostat. Charts in the Driving section, context
+   only; a rule on warm-up time waits until there's a season of history to set
+   a threshold from (it depends on the outside temperature).
    The real risk it covers is a Car Scanner profile change silently dropping
    judged sensors.
    **Service log**: dated notes added from the upload-key page with a plain

@@ -28,8 +28,9 @@ CRUISE_SPEED = (60.0, 110.0)
 HIGHWAY_SPEED = (110.0, 180.0)  # lower bound exclusive; >180 treated as a glitch
 CRUISE_MAX_ACCEL = 1.0  # km/h per second, applies to cruise and highway
 
-SUMMARY_VERSION = 5  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
-                     # + rpm_per_kph; 4: + recording quality on TRIP; 5: + misfire events
+SUMMARY_VERSION = 6  # 1: all/idle/cruise; 2: + warm_highway; 3: + driving stats and misfires on TRIP,
+                     # + rpm_per_kph; 4: + recording quality on TRIP; 5: + misfire events;
+                     # 6: + warm-up and cold engine use on TRIP
 
 # Recording quality. Sensors the baseline rules judge (keep in step with
 # baseline.MONITORED; a test checks it) plus the context they need. A recording
@@ -315,3 +316,54 @@ def driving_stats(readings):
         "hard_brakes": hard_brakes,
         "hard_accels": hard_accels,
     }
+
+
+# Warm-up and engine use while cold: context for the Driving section, never judged.
+# A healthy thermostat gets the engine to WARM_COOLANT_C in minutes; slow warm-ups
+# on cold days are an early sign of one sticking open. Hard use (high RPM or load)
+# before the oil is warm is the driving habit that wears an engine most.
+COLD_START_C = 50.0    # a trip that starts below this is a cold start; warm-up is timed only then
+COLD_ENGINE_C = 60.0   # below this the oil is still cold
+HARD_RPM = 3000
+HARD_LOAD_PCT = 60.0
+
+
+def warmup_stats(readings):
+    """{"start_c", "cold_min", "cold_hard_min", "warm_min" | "never_warm"} or None
+    without coolant data.
+
+    warm_min = minutes from the first coolant reading to the first at or above
+    WARM_COOLANT_C, on cold starts only (a warm restart says nothing about the
+    thermostat). never_warm = True when a cold start never got there.
+    cold_min / cold_hard_min = minutes with coolant under COLD_ENGINE_C, and of
+    those, minutes at HARD_RPM or more or engine load HARD_LOAD_PCT or more. Time
+    is the gap after each RPM reading (gaps over MAX_GAP_S are skipped)."""
+    coolant = sorted((r["timestamp_ms"], r["value"]) for r in readings
+                     if r["parameter"] == "coolant_temp_c" and r["value"] is not None)
+    if len(coolant) < 2:
+        return None
+    t0, start_c = coolant[0]
+    out = {"start_c": round(start_c, 1)}
+    if start_c < COLD_START_C:
+        warm_at = next((t for t, v in coolant if v >= WARM_COOLANT_C), None)
+        if warm_at is None:
+            out["never_warm"] = True
+        else:
+            out["warm_min"] = round((warm_at - t0) / 60000, 1)
+    cool = _Series(coolant)
+    load = _Series([(r["timestamp_ms"], r["value"]) for r in readings
+                    if r["parameter"] == "engine_load_pct" and r["value"] is not None])
+    rpm = sorted((r["timestamp_ms"], r["value"]) for r in readings
+                 if r["parameter"] == "rpm" and r["value"] is not None and 0 <= r["value"] <= MAX_PLAUSIBLE_RPM)
+    cold_s = hard_s = 0.0
+    for (t, v), (t_next, _) in zip(rpm, rpm[1:]):
+        dt = (t_next - t) / 1000
+        c = cool.asof(t)
+        if not 0 < dt <= MAX_GAP_S or c is None or c[1] >= COLD_ENGINE_C:
+            continue
+        cold_s += dt
+        l = load.asof(t)
+        if v >= HARD_RPM or (l is not None and l[1] >= HARD_LOAD_PCT):
+            hard_s += dt
+    out.update(cold_min=round(cold_s / 60, 1), cold_hard_min=round(hard_s / 60, 1))
+    return out

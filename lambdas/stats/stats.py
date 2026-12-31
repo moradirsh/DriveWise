@@ -65,6 +65,17 @@ DRIVING = [
               why="Highest speed held for at least two readings in a row (one glitchy reading can't set it)."),
 ]
 TITLES.update({"distance_km@trip": "Distance per trip", "top_speed_kph@trip": "Top speed per trip"})
+# Warm-up and cold engine use (TRIP "warmup", ingest's warmup_stats). Context only.
+ENGINE_USE = [
+    bl.Metric("warm_min", "trip", floor=0,
+              why="Minutes from a cold start (coolant under 50 °C) until coolant reaches 80 °C. It depends on "
+                  "the weather and how you drive, but if it keeps getting longer on similar days, the "
+                  "thermostat may be sticking open."),
+    bl.Metric("cold_hard_min", "trip", floor=0,
+              why="Minutes per trip above 3,000 rpm or 60% engine load while coolant is under 60 °C. Hard use "
+                  "before the oil is warm is the driving habit that wears an engine most."),
+]
+TITLES.update({"warm_min@trip": "Warm-up time (cold starts)", "cold_hard_min@trip": "Hard use while cold"})
 SPLIT_LABELS = (("stopped", "Stopped"), ("city", "Under 60"), ("road", "60-100"), ("highway", "Over 100"))
 SHORT_TRIP_S = 15 * 60  # short trips don't fully recharge the battery
 
@@ -515,6 +526,12 @@ def _driving_summary(trips, days, now):
              ("Avg trip", f"{km / len(picked):.0f} km"), ("Top speed", f"{top:.0f} km/h"),
              ("Short trips", f"{short}"),
              ("Hard braking*", f"{brakes}")]
+    w = [t["warmup"] for t in picked if t.get("warmup")]
+    warm = [float(x["warm_min"]) for x in w if x.get("warm_min") is not None]
+    if w:
+        stats += [("Cold starts", f"{len(warm) + sum(bool(x.get('never_warm')) for x in w)}"),
+                  ("Median warm-up", f"{median(warm):.1f} min" if warm else "–"),
+                  ("Hard use cold", f"{sum(float(x.get('cold_hard_min', 0)) for x in w):.1f} min")]
     cells = "".join(f'<div><span class="tname">{k}</span><span class="tval">{v}</span></div>' for k, v in stats)
     return (f'<section class="card"><h2>Driving</h2><div class="kpis">{cells}</div>'
             f'<p class="meta">Time by speed</p>{_split_bar(totals)}'
@@ -1087,6 +1104,25 @@ def _explanation_card(report, metric):
             f'<p><i>Next check:</i> {escape(f.get("next_check", ""))}</p></section>')
 
 
+def trip_context(trips, summaries, version):
+    """{trip start: (outside °C or None, average moving speed km/h or None)}, so an
+    evidence row can show whether a cold day or a highway run explains it."""
+    keyed = [t for t in trips if "trip_id" in t]
+    outside = {_parse(t): v for t, v in bl.trip_points(keyed, summaries, CONTEXT[-1], version)}
+    out = {}
+    for t in trips:
+        when = _parse(t["start"])
+        speed = (t.get("driving") or {}).get("avg_moving_kph")
+        out[when] = (outside.get(when), float(speed) if speed is not None else None)
+    return out
+
+
+def _context_cells(ctx, when):
+    o, kph = ctx.get(when, (None, None))
+    return (f'<td>{f"{o:.0f} °C" if o is not None else "–"}</td>'
+            f'<td>{f"{kph:.0f}" if kph is not None else "–"}</td>')
+
+
 def _chart_start(t0, points):
     """Don't spend half the chart on days before the data starts."""
     return max(t0, points[0][0] - timedelta(days=1)) if points else t0
@@ -1134,6 +1170,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
     v = verification(issue, notes, issue_checks(issue, trips, summaries, base_by_metric, version))
     verify = f'<p class="verify {v["state"]}">{escape(verification_text(issue, v))}</p>' if v else ""
     tried = _tried_card(issue, now, action, message) if action and issue.get("status") == "open" else ""
+    ctx = trip_context(committed, summaries, version)
     base = base_by_metric.get(issue["metric"]) or {}
     current = base if base.get("status") == "flagged" else {"status": "flagged", "flags": issue.get("flags", [])}
 
@@ -1153,11 +1190,14 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
         ev_rows = "".join(
             f'<tr><td>{_parse(t["start"]):%b %d %H:%M}</td>'
             f'<td>{" · ".join(str(c) for c in _cyl_counts(t))}</td>'
-            f'<td>{len([e for e in (t.get("misfires") or {}).get("events", []) if int(e.get("cyl", 0)) == cyl and e.get("coolant_c") is not None and e["coolant_c"] < 80])}</td></tr>'
+            f'<td>{len([e for e in (t.get("misfires") or {}).get("events", []) if int(e.get("cyl", 0)) == cyl and e.get("coolant_c") is not None and e["coolant_c"] < 80])}</td>'
+            f'{_context_cells(ctx, _parse(t["start"]))}</tr>'
             for t in reversed(logged) if _parse(t["start"]) >= since)
         evidence = ('<section class="card"><h2>Trips since it started</h2>'
-                    f'<table><tr><th>Trip (UTC)</th><th>By cylinder 1 · 2 · 3 · 4</th><th>Cold*</th></tr>{ev_rows}</table>'
-                    f'<p class="meta">*Cylinder {cyl} misfire events with the engine under 80 °C.</p></section>')
+                    '<table><tr><th>Trip (UTC)</th><th>By cylinder 1 · 2 · 3 · 4</th><th>Cold*</th>'
+                    f'<th>Outside</th><th>km/h</th></tr>{ev_rows}</table>'
+                    f'<p class="meta">*Cylinder {cyl} misfire events with the engine under 80 °C. '
+                    'km/h = average while moving.</p></section>')
         conditions = _misfire_conditions_card(committed, cyl, span)
         before_after = _before_after_card(notes, span, now, misfire_cyl=cyl, trips=committed)
     else:
@@ -1177,10 +1217,13 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
             vs = f"{v - band[2]:+.{DECIMALS.get(metric.param, 1)}f}" if band else "–"
             out = band and not (band[0] <= v <= band[1])
             rows.append(f'<tr{" class=out" if out else ""}><td>{t:%b %d %H:%M}</td>'
-                        f'<td>{_fmt_for(metric.param, v)} {escape(unit)}</td><td>{vs}</td></tr>')
+                        f'<td>{_fmt_for(metric.param, v)} {escape(unit)}</td><td>{vs}</td>'
+                        f'{_context_cells(ctx, t)}</tr>')
         evidence = ('<section class="card"><h2>Trips since it started</h2>'
-                    f'<table><tr><th>Trip (UTC)</th><th>Value</th><th>vs normal</th></tr>{"".join(rows)}</table>'
-                    '<p class="meta">Red rows are outside the normal range.</p></section>')
+                    '<table><tr><th>Trip (UTC)</th><th>Value</th><th>vs normal</th><th>Outside</th>'
+                    f'<th>km/h</th></tr>{"".join(rows)}</table>'
+                    '<p class="meta">Red rows are outside the normal range. Outside temperature and average '
+                    'speed while moving help tell a cold day or a highway run from a real change.</p></section>')
         conditions = _other_windows_card(metric, base_by_metric, units)
         before_after = _before_after_card(notes, span, now, points=points, band=band, unit=unit,
                                           param=metric.param)
@@ -1322,6 +1365,10 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
               {"distance_km": "km", "top_speed_kph": "km/h"}[m.param], t0, t1, False, show_trend=False,
               marks=marks)
         for m in DRIVING)
+    driving_cards += "".join(
+        _card(m, _driving_points(committed, m.param, days, now, field="warmup"), None, "min", t0, t1, False,
+              show_trend=False, marks=marks)
+        for m in ENGINE_USE)
     engine = [m for m in bl.MONITORED if not m.param.startswith(("battery", "ctrl"))
               and m.param not in TRANSMISSION_PARAMS]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]

@@ -65,6 +65,10 @@ key, `--rotate-upload` the upload key (old links stop working within ~5 minutes)
 Out of space: `pip cache purge; npm cache clean --force; rm -rf ~/.cache/* cdk.out`.
 pip "Invalid cross-device link" while bundling also means home is full; build in /tmp
 instead with `alias cdk='cdk -o /tmp/cdk.out'` in ~/.bashrc.
+"CLI is not compatible with the CDK library" (cloud assembly schema mismatch): the
+CDK CLI is older than `aws-cdk-lib` in requirements.txt (pinned, so this only happens
+when I bump it). Update the CLI with `npm install -g aws-cdk@latest`, without sudo:
+CloudShell's PATH uses the nvm copy in home, and `sudo npm` updates a different one.
 Stack "does not exist": the CLI uses the console's region; the stack lives in
 us-west-2 (`export AWS_REGION=us-west-2`).
 
