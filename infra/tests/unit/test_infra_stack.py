@@ -377,11 +377,22 @@ def test_dashboard_rows_fit_the_24_column_grid(template):
 def test_stats_lambda_config(template):
     p = _fn(template, "StatsFn")["Properties"]
     assert p["Runtime"] == "python3.13" and p["Architectures"] == ["arm64"]
-    assert p["Timeout"] <= 30
+    assert p["Timeout"] <= 120  # an "Ask" runs a few model calls (ADR 0011)
     env = p["Environment"]["Variables"]
     assert env["STATS_KEY_PARAM"] == "/drivewise/stats-key"
     assert env["UPLOAD_KEY_PARAM"] == "/drivewise/upload-key"
-    assert set(env) == {"TABLE_NAME", "DATA_BUCKET", "STATS_KEY_PARAM", "UPLOAD_KEY_PARAM"}
+    assert env["ANTHROPIC_KEY_PARAM"] == "/drivewise/anthropic-api-key"
+    assert env["MODEL_ID"] == "claude-opus-5-5"
+    assert set(env) == {"TABLE_NAME", "DATA_BUCKET", "STATS_KEY_PARAM", "UPLOAD_KEY_PARAM",
+                        "ANTHROPIC_KEY_PARAM", "MODEL_ID"}
+
+
+def test_stats_ai_is_off_with_bedrock():
+    # The page's AI features use the Anthropic API only; with Bedrock they are off.
+    t = _stack(llm_provider="bedrock")
+    env = _fn(t, "StatsFn")["Properties"]["Environment"]["Variables"]
+    assert "ANTHROPIC_KEY_PARAM" not in env and "MODEL_ID" not in env
+    assert "anthropic-api-key" not in str(_policy_statements(t, "StatsFn"))
 
 
 def test_stats_has_one_function_url_without_iam_auth(template):
@@ -398,22 +409,28 @@ def test_stats_permissions_are_read_only_and_scoped(template):
                                  "dynamodb:Delete", "dynamodb:Update", "sns:", "bedrock"))
                    for a in actions)
     put = [st for st in sts if any(a.startswith(("s3:Put", "s3:Delete")) for a in _actions(st))]
-    assert sorted(map(_actions, put)) == [["s3:PutObject"], ["s3:PutObject", "s3:DeleteObject"]]
-    sign = next(st for st in put if _actions(st) == ["s3:PutObject"])  # to sign uploads (ADR 0009)
-    assert "/raw/*" in str(sign["Resource"]) and "reports" not in str(sign["Resource"])
+    assert sorted(map(_actions, put)) == [["s3:PutObject"], ["s3:PutObject"], ["s3:PutObject", "s3:DeleteObject"]]
+    sign = next(st for st in put if "/raw/*" in str(st["Resource"]))  # to sign uploads (ADR 0009)
+    assert _actions(sign) == ["s3:PutObject"] and "reports" not in str(sign["Resource"])
+    advice = next(st for st in put if "/advice/*" in str(st["Resource"]))  # AI answers (ADR 0011)
+    assert _actions(advice) == ["s3:PutObject"]
+    assert "/raw/" not in str(advice["Resource"]) and "notes" not in str(advice["Resource"])
     notes = next(st for st in put if "s3:DeleteObject" in _actions(st))  # service log: notes/ only
     assert "/notes/*" in str(notes["Resource"])
     assert "/raw/" not in str(notes["Resource"]) and "reports" not in str(notes["Resource"])
     get = [st for st in sts if "s3:GetObject" in _actions(st)]
     assert len(get) == 1 and "/reports/*" in str(get[0]["Resource"]) and "/notes/*" in str(get[0]["Resource"])
+    assert "/advice/*" in str(get[0]["Resource"])
     assert "/raw/" not in str(get[0]["Resource"])  # never the raw CSVs
     lst = [st for st in sts if "s3:ListBucket" in _actions(st)]
-    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*", "notes/*"]}}
+    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*", "notes/*", "advice/*"]}}
     ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
     assert len(ssm) == 1
     assert "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])
     assert "parameter/drivewise/upload-key" in str(ssm[0]["Resource"])
-    assert "anthropic-api-key" not in str(sts)  # the page can't read the model key
+    # The model key, for the upload link's AI features (ADR 0011); no other parameter.
+    assert "parameter/drivewise/anthropic-api-key" in str(ssm[0]["Resource"])
+    assert len(ssm[0]["Resource"]) == 3
 
 
 def test_stats_url_is_an_output(template):

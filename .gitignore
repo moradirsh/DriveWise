@@ -30,3 +30,5 @@ CODE_MAP.txt
 
 # Notes
 docs/decisions/notes/CLAUDE.md
+# Eval run outputs (model text, regenerated each run)
+evals/out/

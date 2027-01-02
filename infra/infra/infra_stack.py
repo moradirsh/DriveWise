@@ -74,6 +74,7 @@ PROFILE_PREFIX = "us."
 LAMBDA_PYTHON = "3.13"
 RAW_PREFIX = "raw/"
 NOTES_PREFIX = "notes/"  # service log notes from the stats page
+ADVICE_PREFIX = "advice/"  # AI next steps, answers and the daily counter (ADR 0011)
 MAX_RECEIVES = 3  # deliveries before a message goes to the DLQ
 
 
@@ -393,10 +394,13 @@ class InfraStack(Stack):
             handler="handler.handler",
             # baseline.py is copied in, so the charts use the exact trip values the rules judge.
             code=_python_code(STATS_SRC, extra_files=[BASELINE_SRC / "baseline.py"]),
-            memory_size=256,
-            timeout=Duration.seconds(15),
+            memory_size=512,
+            # A page load takes about a second; an "Ask" with a few lookups can take a minute.
+            timeout=Duration.seconds(120),
             environment={"TABLE_NAME": table.table_name, "DATA_BUCKET": raw_bucket.bucket_name,
-                         "STATS_KEY_PARAM": STATS_KEY_PARAM, "UPLOAD_KEY_PARAM": UPLOAD_KEY_PARAM},
+                         "STATS_KEY_PARAM": STATS_KEY_PARAM, "UPLOAD_KEY_PARAM": UPLOAD_KEY_PARAM,
+                         **({"MODEL_ID": ANTHROPIC_MODEL, "ANTHROPIC_KEY_PARAM": ANTHROPIC_KEY_PARAM}
+                            if provider == "anthropic" else {})},
             log_group=stats_logs,
         )
         # Read-only on data: Query trips/summaries/BASE# (table + GSI1), list
@@ -407,12 +411,13 @@ class InfraStack(Stack):
             actions=["s3:ListBucket"],
             resources=[raw_bucket.bucket_arn],
             conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{REPORT_PREFIX}*",
-                                                     f"{NOTES_PREFIX}*"]}},
+                                                     f"{NOTES_PREFIX}*", f"{ADVICE_PREFIX}*"]}},
         ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:GetObject"],
             resources=[raw_bucket.arn_for_objects(f"{REPORT_PREFIX}*"),
-                       raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*")],
+                       raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*"),
+                       raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*")],
         ))
         # Service log: the only thing the page writes itself. Small JSON notes
         # under notes/, nowhere else (S3 events only fire for raw/*.csv, so a
@@ -421,10 +426,17 @@ class InfraStack(Stack):
             actions=["s3:PutObject", "s3:DeleteObject"],
             resources=[raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*")],
         ))
+        # AI on the page (ADR 0011): stores its suggestions, answers and a per-day
+        # call counter under advice/. Only with the Anthropic API provider.
+        stats_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:PutObject"],
+            resources=[raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*")],
+        ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"],
             resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{p}"
-                       for p in (STATS_KEY_PARAM, UPLOAD_KEY_PARAM)],
+                       for p in (STATS_KEY_PARAM, UPLOAD_KEY_PARAM)
+                       + ((ANTHROPIC_KEY_PARAM,) if provider == "anthropic" else ())],
         ))
         # Uploads (ADR 0009): the Lambda never writes, but a presigned POST is
         # only as strong as its signer, so the role needs PutObject on raw/.

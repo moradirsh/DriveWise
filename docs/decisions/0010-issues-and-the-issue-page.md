@@ -128,3 +128,7 @@ change would read as the thing that fixed a misfire.
 
 Still no new AWS resources or permissions: verification is computed when the
 page is built, from the trips and notes it already reads.
+
+Later (ADR 0011): the checkbox pre-ticks when the note's words match the issue
+("coil" for misfires). It's a fixed word list, shown before saving, and a box
+I've touched stays as I left it, so the decision is still mine.

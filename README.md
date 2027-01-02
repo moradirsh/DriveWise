@@ -35,6 +35,7 @@ EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
 
 phone bookmark --> Function URL --> StatsFn --> charts from DynamoDB + latest report
                                           \__ upload key: signed POST --> phone uploads CSVs straight to S3 raw/
+                                          \__ upload key: "next step" / "Ask" --> Claude, read-only tools
 
 CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
 ```
@@ -124,6 +125,15 @@ while it sits idle.
      sums up the week (trips, km, open and closed issues) and warns when no drives have
      come in for 5 days, since uploads are manual and a quiet week means nothing is
      being checked.
+   - Claude on the page ([ADR 0011](docs/decisions/0011-ai-on-the-stats-page.md)): an
+     open issue's page has a "Suggest next step" button. Claude gets the evidence on
+     that page, including how my last fix went, and writes the next diagnostic step.
+     It's saved, and the page says when it was written before newer evidence. An "Ask"
+     page answers questions like "is cylinder 4 getting worse?" with six read-only
+     tools over the stored trip summaries, issues and service log. Both are upload-link
+     only and capped per day, and neither can change a flag. When I type a service
+     note, the matching issue's "fix attempt" box pre-ticks from the words ("coil",
+     "thermostat"), and I still confirm it.
    - Recording quality: each trip records how well it was logged (read interval,
      pauses, missing sensors). Measuring my 35 drives showed the long gaps were
      engine-off stops with good data on both sides, so nothing is thrown out; the page
@@ -173,8 +183,17 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Tests:** 202 unit tests (parsers, summaries, ingest, baseline, report with a
-  fake Claude, the stats page and its key check), plus 43 checks on the generated CloudFormation (security, least
+- **Evals for everything Claude writes** ([`evals/`](evals/)). 20 cases (rule results
+  for the report, issue states for the next step, questions for Ask) run through the
+  real code with the real model, graded by rules rather than another model. The main
+  check: every number in the output must come from what the model was given, so an
+  explanation can't add numbers of its own. Others: no made-up part or bulletin
+  numbers, no "this part has failed", weather mentioned when a flag came on an unusual
+  day, and "the data can't answer that" for questions like fuel economy. I run it by
+  hand (about a dollar) when I change a prompt or the model.
+- **Tests:** 224 unit tests (parsers, summaries, ingest, baseline, report with a
+  fake Claude, the stats page and its key check, the AI features' tool loop and the
+  eval checks), plus 44 checks on the generated CloudFormation (security, least
   privilege, cost rules). None of them need an AWS account.
 
 ## Cost
@@ -191,7 +210,7 @@ bill once the pipeline has run for a full month:
 | S3 | raw CSVs (MBs), moved to Infrequent Access after 30 days | < $0.05 |
 | EventBridge, SNS email | a schedule, a few events and emails | free |
 | CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
-| Claude Opus 5.5 (Anthropic API, billed by Anthropic) | only called when there's a new flag (~3K tokens in, ~1K out) | cents |
+| Claude Opus 5.5 (Anthropic API, billed by Anthropic) | reports only when there's a new flag; page features only when I tap them, max 10 a day | cents |
 | SSM Parameter Store | three SecureStrings: the API key, the view key, the upload key (standard tier) | free |
 | **Total** | | **well under $1** |
 
@@ -214,6 +233,7 @@ the tradeoffs.
 - [0008: Phone stats page on a Lambda Function URL](docs/decisions/0008-stats-page-on-a-function-url.md)
 - [0009: Upload drives from the phone](docs/decisions/0009-upload-from-the-phone.md)
 - [0010: Issues, fix verification and the issue page](docs/decisions/0010-issues-and-the-issue-page.md)
+- [0011: AI on the stats page, and evals](docs/decisions/0011-ai-on-the-stats-page.md)
 
 ## If it had more users
 Most of it already works per vehicle. Normal ranges aren't typed in: each one is
@@ -287,7 +307,8 @@ For deploying, smoke tests and my helper scripts, see [infra/README.md](infra/RE
 - `lambdas/ingest/`: CSV adapters, trip summaries, ingest handler
 - `lambdas/baseline/`: drift rules and the nightly baseline Lambda
 - `lambdas/report/`: report rules and the Claude report Lambda (Anthropic API or Bedrock)
-- `lambdas/stats/`: the phone stats page (HTML and SVG charts, built per request)
+- `lambdas/stats/`: the phone stats page (HTML and SVG charts, built per request) and its AI features
+- `evals/`: eval cases and rule-based checks for everything Claude writes
 - `infra/`: AWS CDK stack, its tests, and my CloudShell scripts (smoke test, upload, reprocess, run)
 - `sample-data/`: two small public samples (no VIN or GPS); my full drives stay private
 - `docs/decisions/`: my architecture decision records

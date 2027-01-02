@@ -11,6 +11,9 @@
                                              (optionally tagged as a fix attempt for open
                                              issues), then 303 back to the page (or to the
                                              issue page, for its "Tried something?" box)
+  GET  ...&p=ask                             "Ask your car": recent answers (+ the box, upload key)
+  POST ... action=advise&issue=<metric>      Claude writes the issue's next step (ADR 0011)
+  POST ... action=ask&question=<text>        Claude answers from the stored data (ADR 0011)
 
 The URL itself is public, so the page is protected by long random keys kept
 in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
@@ -23,6 +26,10 @@ Reads: TRIP items, GSI1 summaries, BASE# results and ISSUE# records (DynamoDB), 
 report JSON under reports/vehicle_id=<id>/ (S3).
 Service log: the only thing the Lambda writes itself. One small JSON per
 note under notes/vehicle_id=<id>/ (the role can write nowhere else in S3).
+AI (ADR 0011, upload key only): the next-step suggestions and answers are stored
+under advice/vehicle_id=<id>/, with a per-day counter that caps the calls
+(ai.DAILY_LIMIT). The Anthropic key is read from SSM (ANTHROPIC_KEY_PARAM) only
+when a call is made; without that env var the AI buttons don't appear.
 Upload: the Lambda writes no CSVs itself. With the upload key it signs a
 short-lived S3 POST policy, and the phone sends each CSV straight to S3 under
 raw/vehicle_id=<id>/, where the normal ingest path picks it up.
@@ -40,12 +47,17 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 try:
     import stats as st
+    import ai
 except ImportError:  # running from repo root (tests)
     from lambdas.stats import stats as st
+    from lambdas.stats import ai
 
 VEHICLE_PREFIX = "raw/vehicle_id="
 REPORT_PREFIX = "reports/vehicle_id="
 NOTES_PREFIX = "notes/vehicle_id="
+ADVICE_PREFIX = "advice/vehicle_id="
+ASK_KEEP = 10              # answers shown on the Ask page
+CAR = os.environ.get("CAR_NAME", "2016 Mazda 6 (2.5 SkyActiv petrol, 6-speed automatic)")
 MAX_NOTES = 500            # per vehicle; stops a runaway loop filling the bucket
 MAX_FORM_BYTES = 2048
 VEHICLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -232,6 +244,111 @@ def load(vehicle_id, table, s3, bucket):
     return trips, summaries, base, issues, latest_report(s3, bucket, vehicle_id)
 
 
+def ai_enabled():
+    return bool(os.environ.get("ANTHROPIC_KEY_PARAM"))
+
+
+_ai_client = None
+
+
+def _client(ssm=None):
+    """Anthropic client, built on the first AI call (most page loads never need it)."""
+    global _ai_client
+    if _ai_client is None:
+        key = _secret("ANTHROPIC_KEY_PARAM", ssm)
+        if not key:
+            raise ai.AIError("no API key in SSM")
+        import anthropic
+        _ai_client = anthropic.Anthropic(api_key=key, timeout=100, max_retries=2)
+    return _ai_client
+
+
+def _get_json(s3, bucket, key):
+    """The object's JSON, or None if it doesn't exist. Other errors propagate."""
+    try:
+        return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    except Exception as e:
+        if "NoSuchKey" in f"{type(e).__name__} {e}":
+            return None
+        raise
+
+
+def _put_json(s3, bucket, key, body):
+    s3.put_object(Bucket=bucket, Key=key, ContentType="application/json",
+                  Body=json.dumps(body, default=str))
+
+
+def take_quota(s3, bucket, vehicle_id, today):
+    """Count one AI call against today's cap. False once ai.DAILY_LIMIT is reached.
+    One owner, so read-then-write is fine; the worst race costs one extra call."""
+    key = f"{ADVICE_PREFIX}{vehicle_id}/count-{today:%Y-%m-%d}.json"
+    used = int((_get_json(s3, bucket, key) or {}).get("n", 0))
+    if used >= ai.DAILY_LIMIT:
+        return False
+    _put_json(s3, bucket, key, {"n": used + 1})
+    return True
+
+
+def advice_key(vehicle_id, issue):
+    name = re.sub(r"[^A-Za-z0-9_.@-]", "-", f'{issue["metric"]}_{issue["opened"]}')
+    return f"{ADVICE_PREFIX}{vehicle_id}/next/{name}.json"
+
+
+def load_asks(s3, bucket, vehicle_id):
+    """The newest ASK_KEEP answers, newest first (keys start with the time)."""
+    prefix, keys, token = f"{ADVICE_PREFIX}{vehicle_id}/ask/", [], None
+    while True:
+        kw = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            kw["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kw)
+        keys += [o["Key"] for o in page.get("Contents", [])]
+        token = page.get("NextContinuationToken")
+        if not token:
+            break
+    out = []
+    for key in sorted(keys, reverse=True)[:ASK_KEEP]:
+        body = _get_json(s3, bucket, key)
+        if isinstance(body, dict):
+            out.append(body)
+    return out
+
+
+def run_ai(action, form, vehicle_id, table, s3, bucket, now, client=None, ssm=None):
+    """One "advise" or "ask" POST. Returns the message code for the redirect."""
+    today = now.date()
+    if action == "ask":
+        question = " ".join("".join(c for c in (form.get("question") or [""])[0]
+                                    if c.isprintable() or c.isspace()).split())
+        if not question or len(question) > st.ASK_MAX_CHARS:
+            return "ask_bad"
+    if not take_quota(s3, bucket, vehicle_id, today):
+        return "ai_limit"
+    trips, summaries, base, issues, report = load(vehicle_id, table, s3, bucket)
+    notes = load_notes(s3, bucket, vehicle_id)
+    model = os.environ.get("MODEL_ID", ai.MODEL)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        if action == "advise":
+            issue = st.pick_issue(issues, (form.get("issue") or [""])[0])
+            if issue is None or issue.get("status") != "open":
+                return "ai_error"
+            ev = ai.evidence(issue, trips, summaries, base, report, notes, now)
+            text, used_model = ai.next_step(client or _client(ssm), ev, model)
+            _put_json(s3, bucket, advice_key(vehicle_id, issue),
+                      {"fingerprint": ai.fingerprint(ev), "text": text, "model": used_model, "created_at": stamp})
+            return "advised"
+        data = ai.CarData(trips, summaries, base, issues, notes, now)
+        answer, used_model, tools = ai.ask(client or _client(ssm), question, data, CAR, model)
+        _put_json(s3, bucket, f"{ADVICE_PREFIX}{vehicle_id}/ask/{now:%Y-%m-%dT%H-%M-%S}_{uuid.uuid4().hex[:6]}.json",
+                  {"question": question, "answer": answer, "tools": tools, "model": used_model,
+                   "created_at": stamp})
+        return "asked"
+    except ai.AIError as e:
+        print(json.dumps({"ai": action, "error": str(e)}))
+        return "ai_error"
+
+
 def upload_form(s3, bucket, vehicle_id):
     """Signed S3 POST that only allows keys under raw/vehicle_id=<id>/, up to
     UPLOAD_MAX_BYTES, for UPLOAD_TTL_S. The page's script sets each file's key
@@ -256,7 +373,7 @@ def _s3_client():
                         config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 
 
-def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
+def handler(event, context=None, table=None, s3=None, ssm=None, now=None, ai_client=None):
     method = (event.get("requestContext") or {}).get("http", {}).get("method", "GET")
     qs = event.get("queryStringParameters") or {}
     if method not in ("GET", "POST"):
@@ -292,6 +409,17 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
 
     if method == "POST":
         form = _form(event)
+        action = ((form or {}).get("action") or [""])[0]
+        if action in ("advise", "ask") and ai_enabled():
+            result = run_ai(action, form, vehicle_id, table, s3, bucket, now or datetime.now(timezone.utc),
+                            ai_client, ssm)
+            print(json.dumps({"ai": action, "result": result, "vehicle": vehicle_id}))
+            metric = (form.get("issue") or [""])[0]
+            location = (link(v=vehicle_id, i=metric, n=result) + "#next" if action == "advise" and metric in st.METRICS
+                        else link(v=vehicle_id, p="ask", n=result) + ("#latest" if result == "asked" else ""))
+            return {"statusCode": 303, "body": "",
+                    "headers": {"Location": location, "Cache-Control": "no-store",
+                                "Referrer-Policy": "no-referrer"}}
         today = (now or datetime.now(timezone.utc)).date()
         result = "bad" if form is None else save_note(s3, bucket, vehicle_id, form, today)
         print(json.dumps({"service_note": result, "vehicle": vehicle_id}))
@@ -307,8 +435,15 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
     issue_metric, page_name = qs.get("i"), qs.get("p")
     if issue_metric is not None and issue_metric not in st.METRICS:
         return NOT_FOUND
-    if page_name not in (None, "issues"):
+    if page_name not in (None, "issues", "ask"):
         return NOT_FOUND
+    if page_name == "ask":
+        if not ai_enabled():
+            return NOT_FOUND
+        page = st.build_ask_page(vehicle_id, load_asks(s3, bucket, vehicle_id), now or datetime.now(timezone.utc),
+                                 link(v=vehicle_id), action=link(v=vehicle_id) if can_upload else None,
+                                 message=qs.get("n") if can_upload else None)
+        return _response(200, page, headers("form-action 'self'") if can_upload else None)
 
     started = time.monotonic()
     trips, summaries, base, issues, report = load(vehicle_id, table, s3, bucket)
@@ -317,10 +452,15 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None):
         issue = st.pick_issue(issues, issue_metric, qs.get("o"))
         if issue is None:
             return NOT_FOUND
+        when = now or datetime.now(timezone.utc)
+        advice = _get_json(s3, bucket, advice_key(vehicle_id, issue)) if ai_enabled() else None
+        advice_fp = ai.fingerprint(ai.evidence(issue, trips, summaries, base, report, notes, when)) if advice else None
         page = st.build_issue_page(vehicle_id, issue, trips, summaries, base, report,
-                                   now or datetime.now(timezone.utc), notes, link(r=range_key, v=vehicle_id),
+                                   when, notes, link(r=range_key, v=vehicle_id),
                                    action=link(v=vehicle_id) if can_upload else None,
-                                   message=qs.get("n") if can_upload else None)
+                                   message=qs.get("n") if can_upload else None,
+                                   advice=advice, advice_fp=advice_fp,
+                                   can_advise=can_upload and ai_enabled())
         print(json.dumps({"stats_page": vehicle_id, "issue": issue_metric,
                           "ms": int((time.monotonic() - started) * 1000)}))
         return _response(200, page, headers("form-action 'self'") if can_upload else None)

@@ -661,7 +661,21 @@ def _report_block(report):
 # is built from the file name exactly like infra/upload_drives.sh, so ingest
 # sees raw/vehicle_id=<id>/date=YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS.csv.
 # The handler puts this script's sha256 in the CSP, so keep it a constant.
+# First part: pre-tick a service note's "fix attempt" box when the note's words
+# match that issue (FIX_HINTS). Only a suggestion: a box the owner touched is left alone.
 UPLOAD_JS = r"""
+document.addEventListener("DOMContentLoaded", () => {
+  for (const note of document.querySelectorAll("input.note")) {
+    const boxes = [...note.form.querySelectorAll("label.fixbox input[data-hint]")];
+    for (const b of boxes) b.addEventListener("change", () => { b.dataset.touched = "1"; });
+    note.addEventListener("input", () => {
+      const t = note.value.toLowerCase();
+      for (const b of boxes) {
+        if (!b.dataset.touched) b.checked = b.dataset.hint.split("|").some((w) => t.includes(w));
+      }
+    });
+  }
+});
 const f = document.getElementById("up"), out = document.getElementById("upmsg");
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -741,6 +755,27 @@ def note_marks(notes):
             for i, n in enumerate(ordered, start=1)]
 
 
+# Words in a service note that suggest it is a fix attempt for an issue on this
+# parameter. Used only to pre-tick the box; the owner decides (ADR 0010).
+FIX_HINTS = {
+    "misfires": ("coil", "plug", "spark", "ignition", "misfire", "injector", "boot"),
+    "ltft_b1_pct": ("vacuum", "leak", "intake", "maf", "o2", "oxygen", "injector", "fuel", "pcv",
+                    "gasket", "hose", "air filter", "purge", "smoke test"),
+    "coolant_temp_c": ("thermostat", "coolant", "radiator", "fan", "water pump", "antifreeze", "bleed"),
+    "ctrl_module_v": ("battery", "alternator", "terminal", "ground", "belt", "charging"),
+    "battery_resistance_mohm": ("battery", "terminal", "charg"),
+    "battery_soc_pct": ("battery", "alternator", "terminal", "charg", "parasitic", "drain"),
+    "rpm_per_kph": ("atf", "transmission", "fluid", "tcm", "torque converter", "solenoid"),
+    "lockup_pct": ("atf", "transmission", "fluid", "tcm", "torque converter", "solenoid"),
+    "atf_temp_c": ("atf", "transmission", "fluid", "cooler", "tcm"),
+}
+
+
+def fix_hint(metric):
+    """'coil|plug|...' for a metric's checkbox, '' if no words are known."""
+    return "|".join(FIX_HINTS.get(metric.split("@")[0], ()))
+
+
 def _fix_tag(note, issues=()):
     """' · fix for: Cylinder 1 misfires' for a note tagged as a fix attempt."""
     labels = []
@@ -772,7 +807,8 @@ def _service_card(notes, now, action=None, message=None, issues=()):
     add = ""
     if action:
         open_issues = [i for i in visible_issues(issues, now) if i.get("status") == "open"]
-        ticks = "".join(f'<label class="fixbox"><input type="checkbox" name="fixes" value="{escape(i["metric"])}"> '
+        ticks = "".join(f'<label class="fixbox"><input type="checkbox" name="fixes" value="{escape(i["metric"])}" '
+                        f'data-hint="{escape(fix_hint(i["metric"]))}"> '
                         f'This is a fix attempt for: <b>{escape(issue_title(i))}</b></label>'
                         for i in open_issues)
         add = (f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="add">'
@@ -1227,8 +1263,90 @@ def _tried_card(issue, now, action, message=None):
             f'checked, and it counts as verified after {VERIFY_TRIPS} clean trips in a row.</p></section>')
 
 
+# Claude on the page (ADR 0011): upload link only, on demand, capped per day.
+ASK_MAX_CHARS = 300
+AI_MESSAGES = {"advised": "Next step updated.", "asked": "Answered below.",
+               "ask_bad": f"Type a question first (up to {ASK_MAX_CHARS} characters).",
+               "ai_error": "Claude couldn't answer just now. Try again in a minute.",
+               "ai_limit": "Today's limit for AI suggestions and questions is used up. Try again tomorrow."}
+ASK_EXAMPLES = ("Is cylinder 4 misfiring more than a month ago?",
+                "Does coolant temperature follow the outside temperature?",
+                "How long does the engine take to warm up on cold mornings?",
+                "Did anything change after the last oil change?")
+TOOL_NAMES = {"list_metrics": "metric list", "get_metric_trips": "trip values", "get_misfires": "misfires",
+              "get_issues": "issues", "get_service_log": "service log", "get_driving": "driving"}
+
+
+def _when_text(iso, fmt):
+    try:
+        return f"{_parse(str(iso)):{fmt}}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _paras(text):
+    """Model text as escaped paragraphs: blank line = new paragraph, newline = <br>."""
+    blocks = [b.strip() for b in str(text or "").replace("\r", "").split("\n\n") if b.strip()]
+    return "".join(f'<p>{"<br>".join(escape(line) for line in b.splitlines())}</p>' for b in blocks)
+
+
+def build_ask_page(vehicle_id, asks, now, back="?", action=None, message=None):
+    """"Ask your car": a question box (upload link only) and the recent answers,
+    newest first. asks = [{"question", "answer", "tools", "created_at"}]."""
+    msg = f'<p class="meta" role="status">{escape(AI_MESSAGES[message])}</p>' if message in AI_MESSAGES else ""
+    form = ""
+    if action:
+        examples = "".join(f"<li>{escape(q)}</li>" for q in ASK_EXAMPLES)
+        form = (f'<section class="card"><h2>Ask a question</h2>{msg}'
+                f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="ask">'
+                f'<textarea name="question" maxlength="{ASK_MAX_CHARS}" rows="3" required '
+                'placeholder="e.g. Has the idle fuel trim changed since the new plugs?"></textarea>'
+                '<button type="submit">Ask</button></form>'
+                '<p class="meta">Takes up to a minute. Claude looks up the stored trip summaries, rule results, '
+                'issues and service log, and answers only from them. It can\'t change anything.</p>'
+                f'<details class="hint"><summary>Examples</summary><ul>{examples}</ul></details></section>')
+    rows = []
+    for i, a in enumerate(asks):
+        looked = ", ".join(dict.fromkeys(TOOL_NAMES.get(t, t) for t in a.get("tools") or ()))
+        rows.append(f'<section class="card answer"{" id=latest" if i == 0 else ""}>'
+                    f'<h2>{escape(a.get("question", ""))}</h2>{_paras(a.get("answer"))}'
+                    f'<p class="meta">{escape(_when_text(a.get("created_at"), "%b %d %H:%M"))} UTC'
+                    f'{" · looked up: " + escape(looked) if looked else ""}</p></section>')
+    answers = "".join(rows) or '<p class="empty">No questions asked yet.</p>'
+    body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
+            f'<header><h1>Ask your car</h1><p class="meta">Answers written by Claude from DriveWise data · '
+            f'page built {now:%b %d %H:%M} UTC</p></header>{form}{answers}'
+            '<p class="meta">The rules decide what is flagged; answers only explain the data. '
+            'Numbers in an answer come from the lookups listed under it.</p>')
+    return _html(f"Ask · DriveWise {vehicle_id}", body)
+
+
+def _next_step_card(issue, advice, current_fp, action):
+    """The saved suggestion (written by Claude from this page's evidence), and, given
+    action (upload link with AI on), a button to write or refresh it."""
+    if not advice and not (action and issue.get("status") == "open"):
+        return ""
+    body = ""
+    if advice:
+        stale = advice.get("fingerprint") != current_fp
+        when = _when_text(advice.get("created_at"), "%b %d")
+        body = (f'<div class="advice">{_paras(advice.get("text"))}</div>'
+                f'<p class="meta">Suggested {escape(when)} from the evidence on this page.'
+                + (' <b class="bad">Written before the latest evidence: update it.</b>' if stale else "") + '</p>')
+    button = ""
+    if action and issue.get("status") == "open":
+        label = "Update suggestion" if advice else "Suggest next step"
+        button = (f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="advise">'
+                  f'<input type="hidden" name="issue" value="{escape(issue["metric"])}">'
+                  f'<button type="submit">{label}</button></form>')
+    return (f'<section class="card" id="next"><div class="head"><h2>Next step</h2><span class="chip info">AI</span></div>'
+            f'{body or "<p class=empty>No suggestion yet.</p>"}{button}'
+            '<p class="meta">Written by Claude from the evidence above. The rules decide what is flagged; this only '
+            'suggests what to check next.</p></section>')
+
+
 def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, now, notes=(),
-                     back="?", action=None, message=None):
+                     back="?", action=None, message=None, advice=None, advice_fp=None, can_advise=False):
     """One issue's evidence page. issue = an ISSUE item (baseline.update_issues).
     action = the note form URL (upload link only): adds the "Tried something?" box
     while the issue is open."""
@@ -1246,7 +1364,10 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
     chip, when = _issue_status(issue, notes)
     v = verification(issue, notes, issue_checks(issue, trips, summaries, base_by_metric, version))
     verify = f'<p class="verify {v["state"]}">{escape(verification_text(issue, v))}</p>' if v else ""
-    tried = _tried_card(issue, now, action, message) if action and issue.get("status") == "open" else ""
+    tried = _tried_card(issue, now, action, message if message in NOTE_MESSAGES else None) \
+        if action and issue.get("status") == "open" else ""
+    ai_msg = f'<p class="meta" role="status">{escape(AI_MESSAGES[message])}</p>' if message in AI_MESSAGES else ""
+    next_card = _next_step_card(issue, advice, advice_fp, action if can_advise else None)
     ctx = trip_context(committed, summaries, version)
     base = base_by_metric.get(issue["metric"]) or {}
     current = base if base.get("status") == "flagged" else {"status": "flagged", "flags": issue.get("flags", [])}
@@ -1311,7 +1432,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
                f'{_info_popover(metric, title, "")}</section>')
     body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
             f'<header><h1>{escape(title)}</h1><p class="meta">{escape(when)}</p>{chip}{verify}</header>'
-            f'{tried}{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
+            f'{ai_msg}{next_card}{tried}{summary}{_explanation_card(report, issue["metric"])}<div class="cols">{conditions}{before_after}</div>'
             f'{evidence}<p class="meta">Every number here comes from the stored trip data and the fixed rules; '
             'only the explanation is written by the AI. Rules: docs/decisions/0005.</p>')
     return _html(f"{title} · DriveWise {vehicle_id}", body)
@@ -1394,6 +1515,8 @@ details.report[open]>summary .head h2::after{content:" ▾"}
 .issuelink.bad{color:var(--bad);border-color:currentColor}
 .verify{margin:6px 0;font-size:14px}.verify.verified{color:var(--good)}.verify.not_confirmed{color:var(--bad)}
 .fixtag{font-size:12px;color:var(--muted)}.fixbox{display:block;margin:6px 0;font-size:14px}
+textarea{display:block;width:100%;box-sizing:border-box;font:inherit;font-size:15px;padding:6px;margin:0 0 8px}
+.advice p,.answer p{margin:6px 0;line-height:1.45}.answer h2{font-size:16px}
 .dims{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px 16px}
 .dim .meta{margin:8px 0 2px}
 .brow{display:grid;grid-template-columns:9.5em minmax(0,1fr) 2em;align-items:center;gap:6px;font-size:13px;margin:2px 0}
@@ -1466,6 +1589,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
               and m.param not in TRANSMISSION_PARAMS]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
     last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
+    ask_link = f'<a href="{escape(link(v=vehicle_id, p="ask"))}">Ask</a>' if upload else ""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -1476,7 +1600,8 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         f'{overall}</header><nav>{nav}</nav>'
         '<nav class="jump" aria-label="Sections"><a href="#sec-engine">Engine</a><a href="#sec-transmission">'
         'Transmission</a><a href="#sec-electrical">Electrical</a><a href="#sec-driving">Driving</a>'
-        '<a href="#sec-context">Context</a></nav>'
+        '<a href="#sec-context">Context</a>'
+        f'{ask_link}</nav>'
         f'{_issues_link(issues, link(r=range_key, v=vehicle_id, p="issues"))}'
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'
