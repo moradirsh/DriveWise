@@ -172,16 +172,38 @@ def trend_line(points):
     return slope, median(y - slope * x for x, y in zip(xs, ys))
 
 
+# Each trip is one dot, and trip-to-trip noise (sensor steps, weather) is large next to
+# the changes that matter. The line is a centred rolling median of SMOOTH_TRIPS trips,
+# then a 3-trip average (a median alone flickers when values alternate trip to trip),
+# so the shape (flat, creeping, a step) reads at a glance; the dots stay behind it. Only
+# the picture is smoothed: the rules judge the raw trips (ADR 0005). Counts (misfires)
+# are drawn raw, since a median would hide a one-off spike.
+SMOOTH_TRIPS = 5
+
+
+def rolling_median(points, k=SMOOTH_TRIPS):
+    """[(t, median of the k trips centred on t)]; the window shrinks at the ends."""
+    half, vals = k // 2, [v for _, v in points]
+    return [(t, median(vals[max(0, i - half):i + half + 1])) for i, (t, _) in enumerate(points)]
+
+
+def smoothed(points):
+    """The chart line: rolling median, then a centred 3-trip mean."""
+    med = [v for _, v in rolling_median(points)]
+    return [(t, sum(med[max(0, i - 1):i + 2]) / len(med[max(0, i - 1):i + 2])) for i, (t, _) in enumerate(points)]
+
+
 def _anchor(name):
     return "m-" + name.replace("@", "-").replace("_", "-")
 
 
 def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="", trend=None, marks=(),
-              period=None):
+              period=None, smooth=True):
     """points = [(datetime, value)], oldest first. band = (low, high, center) or None.
     trend = (slope per day, intercept) from trend_line(), or None.
     marks = [(datetime, number, text)]: service log notes, drawn as numbered dashed lines.
-    period = (start, end) datetimes to shade (an issue's period), or None."""
+    period = (start, end) datetimes to shade (an issue's period), or None.
+    smooth = draw the rolling median as the line and fade the dots (False for counts)."""
     if not points:
         return '<p class="empty">No trips with enough data in this range.</p>'
     values = [v for _, v in points]
@@ -235,7 +257,11 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="",
             parts.append(f'<line class="mark" x1="{x(when):.1f}" x2="{x(when):.1f}" y1="{MT}" y2="{H - MB}">'
                          f'<title>{when:%b %d}: {escape(text)}</title></line>'
                          f'<text class="marknum" x="{x(when) + 3:.1f}" y="{MT + 9}">{num}</text>')
-    if len(points) > 1:
+    smooth = smooth and len(points) >= SMOOTH_TRIPS
+    if smooth:
+        path = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in smoothed(points))
+        parts.append(f'<polyline class="line smooth" points="{path}"/>')
+    elif len(points) > 1:
         path = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in points)
         parts.append(f'<polyline class="line" points="{path}"/>')
     if trend:
@@ -246,16 +272,18 @@ def svg_chart(points, t0, t1, band=None, limits=(None, None), unit="", label="",
                      f'y1="{y(ya):.1f}" y2="{y(yb):.1f}"/>')
     for i, (t, v) in enumerate(points):
         outside = band and not (band[0] <= v <= band[1])
-        cls = "dot out" if outside else "dot"
-        r = 5 if i == len(points) - 1 else 4
+        last = i == len(points) - 1
+        cls = "dot out" if outside else "dot" if last or not smooth else "dot faint"
+        r = 5 if last else 4
         parts.append(f'<circle class="{cls}" cx="{x(t):.1f}" cy="{y(v):.1f}" r="{r}">'
                      f'<title>{t:%b %d %H:%M} UTC: {_fmt(v)} {escape(unit)}</title></circle>')
     parts.append("</svg>")
     return "".join(parts)
 
 
-def sparkline(points, band=None, bad=False):
-    """Tiny chart for the overview tiles: line, normal band, latest dot."""
+def sparkline(points, band=None, bad=False, smooth=True):
+    """Tiny chart for the overview tiles: line (rolling median unless smooth=False),
+    normal band, latest trip's dot."""
     if not points:
         return ""
     values = [v for _, v in points] + (list(band[:2]) if band else [])
@@ -275,8 +303,9 @@ def sparkline(points, band=None, bad=False):
         out.append(f'<rect class="band" x="0" y="{y(band[1]):.1f}" width="120" '
                    f'height="{max(y(band[0]) - y(band[1]), 1):.1f}"/>')
     if n > 1:
+        line = smoothed(points) if smooth and n >= SMOOTH_TRIPS else points
         out.append('<polyline class="spark" points="'
-                   + " ".join(f"{x(i):.1f},{y(v):.1f}" for i, (_, v) in enumerate(points)) + '"/>')
+                   + " ".join(f"{x(i):.1f},{y(v):.1f}" for i, (_, v) in enumerate(line)) + '"/>')
     out.append(f'<circle class="dot{" out" if bad else ""}" cx="{x(n - 1):.1f}" '
                f'cy="{y(points[-1][1]):.1f}" r="3"/></svg>')
     return "".join(out)
@@ -505,7 +534,7 @@ def _misfire_card(trips, days, now, t0, t1, marks=(), base=None):
         + "</td></tr>"
         for t, x in reversed(list(zip(picked, m))))
     return (head + f'<p class="says">{escape(says)}</p><p class="facts">{escape(" · ".join(facts))}</p>'
-            f'{svg_chart(points, t0, t1, unit="misfires", label=title, marks=marks)}'
+            f'{svg_chart(points, t0, t1, unit="misfires", label=title, marks=marks, smooth=False)}'
             f'{_info_popover(MISFIRES, title, rows)}</section>')
 
 
@@ -619,7 +648,7 @@ def _misfire_tile(trips, days, now, base):
         value = f"{int(points[-1][1])} last trip" if points else "–"
     return (f'<a class="tile" href="#{_anchor(MISFIRES.name)}"><span class="tname">Misfires</span>'
             f'<span class="tval"><span class="{cls}">{icon}</span> {escape(value)}</span>'
-            f'{sparkline(points, None, status == "flagged")}</a>')
+            f'{sparkline(points, None, status == "flagged", smooth=False)}</a>')
 
 
 def _info_popover(metric, title, rows):
@@ -1384,7 +1413,7 @@ def build_issue_page(vehicle_id, issue, trips, summaries, base_items, report, no
         unit, band = "misfires", None
         t0 = _chart_start(t0, points)
         says = describe(MISFIRES, points, current, "", None, None)
-        chart = svg_chart(points, t0, t1, unit=unit, label=title, marks=marks, period=span)
+        chart = svg_chart(points, t0, t1, unit=unit, label=title, marks=marks, period=span, smooth=False)
         ev_rows = "".join(
             f'<tr><td>{_parse(t["start"]):%b %d %H:%M}</td>'
             f'<td>{" · ".join(str(c) for c in _cyl_counts(t))}</td>'
@@ -1465,6 +1494,7 @@ svg{width:100%;height:auto;display:block}
 .limit{stroke:var(--bad);stroke-width:1;stroke-dasharray:5 4;opacity:.7}
 .line{fill:none;stroke:var(--series);stroke-width:2;opacity:.35}
 .dot{fill:var(--series);stroke:var(--surface);stroke-width:2}.dot.out{fill:var(--bad)}
+.line.smooth{opacity:1;stroke-linejoin:round;stroke-linecap:round}.dot.faint{opacity:.45}
 .more{background:none;border:0;padding:4px 0;margin-top:4px;color:var(--muted);font-size:13px;cursor:pointer}
 .more::before{content:"ⓘ ";}
 .pop{border:0;border-radius:14px;padding:14px 16px;width:min(420px,92vw);max-height:75vh;overflow:auto;
@@ -1616,6 +1646,8 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         '<span class="meta">oil, intake and outside temperature, recording quality</span></summary>'
         f'{cards(CONTEXT, False, _quality_card(committed, days, now))}</details>'
         '<p class="meta">Dots = one trip each (median while warm, in that driving condition). '
+        f'Blue line = the typical value around each trip (median of {SMOOTH_TRIPS} trips), to show the shape; '
+        'the rules judge the trips themselves. '
         'Shaded band = normal for this car, from earlier trips. Red dot = outside normal. '
         'Dark line = trend over the trips shown (needs 10+ trips over 4+ weeks). '
         'Rules: docs/decisions/0005.</p></main></body></html>'

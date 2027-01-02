@@ -154,3 +154,14 @@ StatsFn --> key check (SSM /drivewise/stats-key) --> 404 if wrong, before any re
   answers "how does this compare to normal now", which is the useful question.
 - **No alarm on StatsFn.** If it fails I'll notice when I open it, and its
   errors appear in the dashboard's error table.
+
+## Update: a smoothed line instead of connecting every dot
+With one dot per trip, the line joined every trip, and trip-to-trip noise (fuel
+trim moves in 0.78% steps, coolant with the weather) made every chart a zigzag.
+Clumps of trips in one week and gaps with no driving made it worse. The line is
+now a centred rolling median of 5 trips followed by a 3-trip average (a median
+alone flickers when values alternate), drawn solid over faded dots. A step like
+my fuel-trim jump reads as a step; a steady metric reads as flat. Red dots and
+the latest trip stay solid. Only the picture is smoothed: the rules still judge
+the raw trips. Misfire counts stay raw, since a median would hide a one-off
+spike. The tile sparklines use the same line.

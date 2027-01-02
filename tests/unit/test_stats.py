@@ -891,3 +891,26 @@ def test_flagged_card_mentions_a_beyond_range_outside_temperature():
     base["outside"] = {"latest_c": Decimal(38), "learned_c": [Decimal(13), Decimal(33)], "beyond": "hotter"}
     body = call(table=FakeTable(its, page_size=100))["body"]
     assert "Outside 38 °C on the latest trip, hotter than any trip in the normal range (13 to 33 °C)" in body
+
+
+def test_rolling_median_follows_a_step_and_ignores_one_off_trips():
+    t = [NOW + timedelta(days=i) for i in range(10)]
+    step = st.rolling_median(list(zip(t, [2, 2, 2, 2, 2, 9, 9, 9, 9, 9])))
+    assert [v for _, v in step] == [2, 2, 2, 2, 2, 9, 9, 9, 9, 9]  # a real step shows where it happens
+    spike = st.rolling_median(list(zip(t, [2, 2, 2, 2, 8, 2, 2, 2, 2, 2])))
+    assert all(v == 2 for _, v in spike)  # one odd trip doesn't bend the line (its dot still shows)
+    line = [v for _, v in st.smoothed(list(zip(t, [2, 2, 2, 2, 2, 9, 9, 9, 9, 9])))]
+    assert line[:4] == [2, 2, 2, 2] and line[-4:] == [9, 9, 9, 9] and line == sorted(line)
+    flicker = [v for _, v in st.smoothed(list(zip(t, [87, 89] * 5)))]
+    assert max(flicker[2:-2]) - min(flicker[2:-2]) < 1  # a 2-degree flicker shrinks to under a third
+
+
+def test_charts_draw_the_smoothed_line_over_faded_dots_but_counts_stay_raw():
+    pts = [(NOW + timedelta(days=i), float(v)) for i, v in enumerate([2, 3, 2, 3, 2, 3, 2])]
+    svg = st.svg_chart(pts, pts[0][0], pts[-1][0], band=(0, 10, 5))
+    assert svg.count('class="line smooth"') == 1 and svg.count('class="dot faint"') == 6
+    assert svg.count('class="dot"') == 1  # the latest trip stays solid
+    raw = st.svg_chart(pts, pts[0][0], pts[-1][0], smooth=False)
+    assert "smooth" not in raw and "faint" not in raw and 'class="line"' in raw
+    few = st.svg_chart(pts[:3], pts[0][0], pts[2][0])
+    assert "smooth" not in few  # too few trips to smooth: plain line
