@@ -74,7 +74,8 @@ PROFILE_PREFIX = "us."
 LAMBDA_PYTHON = "3.13"
 RAW_PREFIX = "raw/"
 NOTES_PREFIX = "notes/"  # service log notes from the stats page
-ADVICE_PREFIX = "advice/"  # AI next steps, answers and the daily counter (ADR 0011)
+ADVICE_PREFIX = "advice/"  # AI next steps, tuning reviews and the daily counter (ADR 0011, 0012)
+CONFIG_PREFIX = "config/"  # the owner's accepted tuning settings, read nightly by the baseline (ADR 0012)
 MAX_RECEIVES = 3  # deliveries before a message goes to the DLQ
 
 
@@ -264,11 +265,16 @@ class InfraStack(Stack):
         # Reads trips (Query on the table) and summaries (Query on GSI1),
         # writes BASE# items. No GetItem, Scan or Delete needed.
         table.grant(baseline_fn, "dynamodb:Query", "dynamodb:BatchWriteItem")
-        # Only lists the vehicle_id=<id>/ folder names under raw/; can't read the CSVs.
+        # Only lists the vehicle_id=<id>/ folder names under raw/ (can't read the CSVs),
+        # and reads the accepted tuning settings under config/ (ADR 0012).
         baseline_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:ListBucket"],
             resources=[raw_bucket.bucket_arn],
-            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*"]}},
+            conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{CONFIG_PREFIX}*"]}},
+        ))
+        baseline_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[raw_bucket.arn_for_objects(f"{CONFIG_PREFIX}*")],
         ))
         # 11:00 UTC = 3-4 am Pacific, after the day's drives are in. EventBridge
         # schedules are free; it retries a failed run twice on its own.
@@ -411,13 +417,15 @@ class InfraStack(Stack):
             actions=["s3:ListBucket"],
             resources=[raw_bucket.bucket_arn],
             conditions={"StringLike": {"s3:prefix": [f"{RAW_PREFIX}*", f"{REPORT_PREFIX}*",
-                                                     f"{NOTES_PREFIX}*", f"{ADVICE_PREFIX}*"]}},
+                                                     f"{NOTES_PREFIX}*", f"{ADVICE_PREFIX}*",
+                                                     f"{CONFIG_PREFIX}*"]}},
         ))
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:GetObject"],
             resources=[raw_bucket.arn_for_objects(f"{REPORT_PREFIX}*"),
                        raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*"),
-                       raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*")],
+                       raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*"),
+                       raw_bucket.arn_for_objects(f"{CONFIG_PREFIX}*")],
         ))
         # Service log: the only thing the page writes itself. Small JSON notes
         # under notes/, nowhere else (S3 events only fire for raw/*.csv, so a
@@ -426,12 +434,24 @@ class InfraStack(Stack):
             actions=["s3:PutObject", "s3:DeleteObject"],
             resources=[raw_bucket.arn_for_objects(f"{NOTES_PREFIX}*")],
         ))
-        # AI on the page (ADR 0011): stores its suggestions, answers and a per-day
-        # call counter under advice/. Only with the Anthropic API provider.
+        # AI on the page (ADR 0011, 0012): stores next steps, tuning reviews and a
+        # per-day call counter under advice/, and the settings the owner accepts
+        # under config/ (the code only writes values inside baseline.tunable() bounds).
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:PutObject"],
-            resources=[raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*")],
+            resources=[raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}*"),
+                       raw_bucket.arn_for_objects(f"{CONFIG_PREFIX}*")],
         ))
+        if provider == "anthropic":
+            # Monthly tuning review (ADR 0012): 12:00 UTC on the 1st, after that
+            # night's baseline. One model call per vehicle; free schedule.
+            events.Rule(
+                self, "TuningMonthly",
+                schedule=events.Schedule.cron(minute="0", hour="12", day="1"),
+                targets=[targets.LambdaFunction(
+                    stats_fn, event=events.RuleTargetInput.from_object({"tuning_review": True}),
+                    retry_attempts=0)],
+            )
         stats_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"],
             resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{p}"
@@ -465,6 +485,16 @@ class InfraStack(Stack):
         # Report emails end with a link to the page, so it's one tap from the inbox.
         report_fn.add_environment("STATS_URL", stats_url.url)
         report_fn.add_environment("STATS_KEY_PARAM", STATS_KEY_PARAM)
+        # The Sunday digest mentions the latest tuning review (ADR 0012): read-only, that file only.
+        report_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:ListBucket"],
+            resources=[raw_bucket.bucket_arn],
+            conditions={"StringLike": {"s3:prefix": [f"{ADVICE_PREFIX}vehicle_id=*/tuning/*"]}},
+        ))
+        report_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[raw_bucket.arn_for_objects(f"{ADVICE_PREFIX}vehicle_id=*/tuning/*")],
+        ))
         report_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"],
             resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{STATS_KEY_PARAM}"],

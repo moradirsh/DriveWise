@@ -35,7 +35,8 @@ EventBridge 11:00 UTC --> BaselineFn --> BASE# results in DynamoDB
 
 phone bookmark --> Function URL --> StatsFn --> charts from DynamoDB + latest report
                                           \__ upload key: signed POST --> phone uploads CSVs straight to S3 raw/
-                                          \__ upload key: "next step" / "Ask" --> Claude, read-only tools
+                                          \__ upload key: "next step" --> Claude; Tuning page --> accepted settings in S3 config/
+EventBridge 1st of month --> StatsFn tuning review --> proposals for me to accept (BaselineFn reads config/)
 
 CloudWatch: 3 alarms + one dashboard (AWS metrics and Logs Insights only)
 ```
@@ -128,12 +129,20 @@ while it sits idle.
    - Claude on the page ([ADR 0011](docs/decisions/0011-ai-on-the-stats-page.md)): an
      open issue's page has a "Suggest next step" button. Claude gets the evidence on
      that page, including how my last fix went, and writes the next diagnostic step.
-     It's saved, and the page says when it was written before newer evidence. An "Ask"
-     page answers questions like "is cylinder 4 getting worse?" with six read-only
-     tools over the stored trip summaries, issues and service log. Both are upload-link
-     only and capped per day, and neither can change a flag. When I type a service
-     note, the matching issue's "fix attempt" box pre-ticks from the words ("coil",
-     "thermostat"), and I still confirm it.
+     It's saved, and the page says when it was written before newer evidence. When I
+     type a service note, the matching issue's "fix attempt" box pre-ticks from the
+     words ("coil", "thermostat"), and I still confirm it.
+   - Tuning review ([ADR 0012](docs/decisions/0012-tuning-review.md)): once a month,
+     code replays the rules over every trip and collects how each one behaved: how
+     often it flagged, how many flags lasted a single trip, how past issues ended, how
+     much it follows the weather. Claude reads that and may propose a setting change
+     (say, coolant's smallest flagged change from 3 to 6 °C), with up to three
+     observations. Code then replays the history with the proposed value: "flagged
+     after 5 trips now, 0 with this change; past issues still caught: 1 of 1", with a
+     warning if it would have hidden a real problem. Nothing changes until I tap
+     Accept, only floors and the misfire trip count can move, each within fixed
+     bounds, and the safety limits never change. Accepted settings go to a small file
+     the nightly rules read, with a log and a Reset button.
    - Recording quality: each trip records how well it was logged (read interval,
      pauses, missing sensors). Measuring my 35 drives showed the long gaps were
      engine-off stops with good data on both sides, so nothing is thrown out; the page
@@ -183,18 +192,20 @@ while it sits idle.
   every link: ingest, the rules flag exactly that metric, the baseline's event
   triggers the report on its own, the email goes out, and the stats page shows the
   red dots and the open issue. Then it deletes the fake car. The same drives run offline as a unit test.
-- **Evals for everything Claude writes** ([`evals/`](evals/)). 20 cases (rule results
-  for the report, issue states for the next step, questions for Ask) run through the
-  real code with the real model, graded by rules rather than another model. The main
-  check: every number in the output must come from what the model was given, so an
-  explanation can't add numbers of its own. Others: no made-up part or bulletin
-  numbers, no "this part has failed", weather mentioned when a flag came on an unusual
-  day, and "the data can't answer that" for questions like fuel economy. I run it by
-  hand (about a dollar) when I change a prompt or the model.
-- **Tests:** 224 unit tests (parsers, summaries, ingest, baseline, report with a
-  fake Claude, the stats page and its key check, the AI features' tool loop and the
-  eval checks), plus 44 checks on the generated CloudFormation (security, least
-  privilege, cost rules). None of them need an AWS account.
+- **Evals for everything Claude writes** ([`evals/`](evals/)). 17 cases (rule results
+  for the report, issue states for the next step, car histories for the tuning review)
+  run through the real code with the real model, graded by rules rather than another
+  model. The main check: every number in the output must come from what the model was
+  given, so an explanation can't add numbers of its own. Others: no made-up part or
+  bulletin numbers, no "this part has failed", weather mentioned when a flag came on an
+  unusual day, tuning proposals inside the bounds and never hiding a real issue, and
+  restraint when the history is short. I run it by hand (about a dollar) when I change
+  a prompt or the model.
+- **Tests:** 234 unit tests (parsers, summaries, ingest, baseline, report with a
+  fake Claude, the stats page and its key check, the next step, the tuning review's
+  bounds, backtest and page actions, and the eval checks), plus 45 checks on the
+  generated CloudFormation (security, least privilege, cost rules). None of them need
+  an AWS account.
 
 ## Cost
 I wanted this to cost basically nothing while it's idle, and I have a $10/month
@@ -210,7 +221,7 @@ bill once the pipeline has run for a full month:
 | S3 | raw CSVs (MBs), moved to Infrequent Access after 30 days | < $0.05 |
 | EventBridge, SNS email | a schedule, a few events and emails | free |
 | CloudWatch | 3 alarms, 1 dashboard, no custom metrics ([ADR 0007](docs/decisions/0007-dashboard-without-custom-metrics.md)), 14-day logs | free tier |
-| Claude Opus 5.5 (Anthropic API, billed by Anthropic) | reports only when there's a new flag; page features only when I tap them, max 10 a day | cents |
+| Claude Opus 5.5 (Anthropic API, billed by Anthropic) | reports only when there's a new flag; one tuning review a month; page features only when I tap them, max 10 a day | cents |
 | SSM Parameter Store | three SecureStrings: the API key, the view key, the upload key (standard tier) | free |
 | **Total** | | **well under $1** |
 
@@ -234,6 +245,7 @@ the tradeoffs.
 - [0009: Upload drives from the phone](docs/decisions/0009-upload-from-the-phone.md)
 - [0010: Issues, fix verification and the issue page](docs/decisions/0010-issues-and-the-issue-page.md)
 - [0011: AI on the stats page, and evals](docs/decisions/0011-ai-on-the-stats-page.md)
+- [0012: A monthly tuning review: Claude proposes, code backtests, I decide](docs/decisions/0012-tuning-review.md)
 
 ## If it had more users
 Most of it already works per vehicle. Normal ranges aren't typed in: each one is
@@ -249,7 +261,10 @@ sensors come from Car Scanner's SkyActiv profile, and another car logs different
 names, units and sensors. That's where I'd use AI: when a new car's first CSV
 arrives, Claude suggests which canonical sensor each unknown name maps to and its
 unit, the owner confirms once, and the mapping is saved. It reads labels; it never
-sets thresholds or decides a flag. The rest is plumbing: cylinder count and the
+sets thresholds or decides a flag. Per-car settings already adapt through the monthly
+tuning review: Claude proposes, a replay of that car's own history tests the proposal,
+and the owner accepts it, so a second car's rules would drift toward what suits it
+without anyone hand-building a profile. The rest is plumbing: cylinder count and the
 per-car temperature effect measured per vehicle instead of written for mine, and
 accounts instead of secret links.
 
@@ -307,7 +322,7 @@ For deploying, smoke tests and my helper scripts, see [infra/README.md](infra/RE
 - `lambdas/ingest/`: CSV adapters, trip summaries, ingest handler
 - `lambdas/baseline/`: drift rules and the nightly baseline Lambda
 - `lambdas/report/`: report rules and the Claude report Lambda (Anthropic API or Bedrock)
-- `lambdas/stats/`: the phone stats page (HTML and SVG charts, built per request) and its AI features
+- `lambdas/stats/`: the phone stats page (HTML and SVG charts, built per request), the next step and the tuning review
 - `evals/`: eval cases and rule-based checks for everything Claude writes
 - `infra/`: AWS CDK stack, its tests, and my CloudShell scripts (smoke test, upload, reprocess, run)
 - `sample-data/`: two small public samples (no VIN or GPS); my full drives stay private

@@ -11,9 +11,11 @@
                                              (optionally tagged as a fix attempt for open
                                              issues), then 303 back to the page (or to the
                                              issue page, for its "Tried something?" box)
-  GET  ...&p=ask                             "Ask your car": recent answers (+ the box, upload key)
   POST ... action=advise&issue=<metric>      Claude writes the issue's next step (ADR 0011)
-  POST ... action=ask&question=<text>        Claude answers from the stored data (ADR 0011)
+  GET  ...&p=tuning                          rules settings, the latest tuning review, change log
+  POST ... action=review                     run the tuning review now (ADR 0012)
+  POST ... action=tune_accept|tune_dismiss&pid=<id>, action=tune_reset&metric=..&setting=..
+  Event {"tuning_review": true}              the monthly schedule: review every vehicle
 
 The URL itself is public, so the page is protected by long random keys kept
 in SSM Parameter Store (SecureStrings, created by infra/stats_url.sh):
@@ -26,10 +28,13 @@ Reads: TRIP items, GSI1 summaries, BASE# results and ISSUE# records (DynamoDB), 
 report JSON under reports/vehicle_id=<id>/ (S3).
 Service log: the only thing the Lambda writes itself. One small JSON per
 note under notes/vehicle_id=<id>/ (the role can write nowhere else in S3).
-AI (ADR 0011, upload key only): the next-step suggestions and answers are stored
-under advice/vehicle_id=<id>/, with a per-day counter that caps the calls
-(ai.DAILY_LIMIT). The Anthropic key is read from SSM (ANTHROPIC_KEY_PARAM) only
-when a call is made; without that env var the AI buttons don't appear.
+AI (upload key only): next-step suggestions (ADR 0011) and tuning reviews (ADR 0012)
+are stored under advice/vehicle_id=<id>/, with a per-day counter that caps the
+on-demand calls (ai.DAILY_LIMIT). The Anthropic key is read from SSM
+(ANTHROPIC_KEY_PARAM) only when a call is made; without that env var the AI
+buttons don't appear. Accepted tuning settings go to config/vehicle_id=<id>/tuning.json,
+which the nightly baseline reads; the page can only write values inside
+baseline.tunable() bounds.
 Upload: the Lambda writes no CSVs itself. With the upload key it signs a
 short-lived S3 POST policy, and the phone sends each CSV straight to S3 under
 raw/vehicle_id=<id>/, where the normal ingest path picks it up.
@@ -48,16 +53,18 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 try:
     import stats as st
     import ai
+    import tuning as tu
 except ImportError:  # running from repo root (tests)
     from lambdas.stats import stats as st
     from lambdas.stats import ai
+    from lambdas.stats import tuning as tu
 
 VEHICLE_PREFIX = "raw/vehicle_id="
 REPORT_PREFIX = "reports/vehicle_id="
 NOTES_PREFIX = "notes/vehicle_id="
 ADVICE_PREFIX = "advice/vehicle_id="
-ASK_KEEP = 10              # answers shown on the Ask page
-CAR = os.environ.get("CAR_NAME", "2016 Mazda 6 (2.5 SkyActiv petrol, 6-speed automatic)")
+CONFIG_PREFIX = "config/vehicle_id="
+TUNING_LOG_KEEP = 50
 MAX_NOTES = 500            # per vehicle; stops a runaway loop filling the bucket
 MAX_FORM_BYTES = 2048
 VEHICLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -264,13 +271,13 @@ def _client(ssm=None):
 
 
 def _get_json(s3, bucket, key):
-    """The object's JSON, or None if it doesn't exist. Other errors propagate."""
-    try:
-        return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
-    except Exception as e:
-        if "NoSuchKey" in f"{type(e).__name__} {e}":
-            return None
-        raise
+    """The object's JSON, or None if it doesn't exist. Lists the exact key first: the
+    role's ListBucket is limited to prefixes, and then a GET on a missing key is a 403
+    (AccessDenied), not a 404, so "missing" can't be told from the GET error."""
+    page = s3.list_objects_v2(Bucket=bucket, Prefix=key)
+    if not any(o["Key"] == key for o in page.get("Contents", [])):
+        return None
+    return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
 
 
 def _put_json(s3, bucket, key, body):
@@ -294,59 +301,109 @@ def advice_key(vehicle_id, issue):
     return f"{ADVICE_PREFIX}{vehicle_id}/next/{name}.json"
 
 
-def load_asks(s3, bucket, vehicle_id):
-    """The newest ASK_KEEP answers, newest first (keys start with the time)."""
-    prefix, keys, token = f"{ADVICE_PREFIX}{vehicle_id}/ask/", [], None
-    while True:
-        kw = {"Bucket": bucket, "Prefix": prefix}
-        if token:
-            kw["ContinuationToken"] = token
-        page = s3.list_objects_v2(**kw)
-        keys += [o["Key"] for o in page.get("Contents", [])]
-        token = page.get("NextContinuationToken")
-        if not token:
-            break
-    out = []
-    for key in sorted(keys, reverse=True)[:ASK_KEEP]:
-        body = _get_json(s3, bucket, key)
-        if isinstance(body, dict):
-            out.append(body)
-    return out
+def review_key(vehicle_id):
+    return f"{ADVICE_PREFIX}{vehicle_id}/tuning/latest.json"
 
 
-def run_ai(action, form, vehicle_id, table, s3, bucket, now, client=None, ssm=None):
-    """One "advise" or "ask" POST. Returns the message code for the redirect."""
-    today = now.date()
-    if action == "ask":
-        question = " ".join("".join(c for c in (form.get("question") or [""])[0]
-                                    if c.isprintable() or c.isspace()).split())
-        if not question or len(question) > st.ASK_MAX_CHARS:
-            return "ask_bad"
-    if not take_quota(s3, bucket, vehicle_id, today):
+def config_key(vehicle_id):
+    return f"{CONFIG_PREFIX}{vehicle_id}/tuning.json"
+
+
+def load_config(s3, bucket, vehicle_id):
+    """{"settings": {metric: {setting: value}}, "log": [...]}; settings cleaned to the bounds."""
+    body = _get_json(s3, bucket, config_key(vehicle_id)) or {}
+    log = body.get("log") if isinstance(body.get("log"), list) else []
+    return {"settings": st.bl.clean_tuning(body.get("settings")), "log": log}
+
+
+def advise(form, vehicle_id, table, s3, bucket, now, client=None, ssm=None):
+    """The "Suggest next step" POST. Returns the message code for the redirect."""
+    if not take_quota(s3, bucket, vehicle_id, now.date()):
         return "ai_limit"
     trips, summaries, base, issues, report = load(vehicle_id, table, s3, bucket)
-    notes = load_notes(s3, bucket, vehicle_id)
-    model = os.environ.get("MODEL_ID", ai.MODEL)
-    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        if action == "advise":
-            issue = st.pick_issue(issues, (form.get("issue") or [""])[0])
-            if issue is None or issue.get("status") != "open":
-                return "ai_error"
-            ev = ai.evidence(issue, trips, summaries, base, report, notes, now)
-            text, used_model = ai.next_step(client or _client(ssm), ev, model)
-            _put_json(s3, bucket, advice_key(vehicle_id, issue),
-                      {"fingerprint": ai.fingerprint(ev), "text": text, "model": used_model, "created_at": stamp})
-            return "advised"
-        data = ai.CarData(trips, summaries, base, issues, notes, now)
-        answer, used_model, tools = ai.ask(client or _client(ssm), question, data, CAR, model)
-        _put_json(s3, bucket, f"{ADVICE_PREFIX}{vehicle_id}/ask/{now:%Y-%m-%dT%H-%M-%S}_{uuid.uuid4().hex[:6]}.json",
-                  {"question": question, "answer": answer, "tools": tools, "model": used_model,
-                   "created_at": stamp})
-        return "asked"
-    except ai.AIError as e:
-        print(json.dumps({"ai": action, "error": str(e)}))
+    issue = st.pick_issue(issues, (form.get("issue") or [""])[0])
+    if issue is None or issue.get("status") != "open":
         return "ai_error"
+    notes = load_notes(s3, bucket, vehicle_id)
+    try:
+        ev = ai.evidence(issue, trips, summaries, base, report, notes, now)
+        text, used_model = ai.next_step(client or _client(ssm), ev, os.environ.get("MODEL_ID", ai.MODEL))
+    except ai.AIError as e:
+        print(json.dumps({"ai": "advise", "error": str(e)}))
+        return "ai_error"
+    _put_json(s3, bucket, advice_key(vehicle_id, issue),
+              {"fingerprint": ai.fingerprint(ev), "text": text, "model": used_model,
+               "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    return "advised"
+
+
+def run_review(vehicle_id, table, s3, bucket, now, client=None, ssm=None):
+    """One tuning review, stored as the vehicle's latest. Returns a message code."""
+    trips, summaries, base, issues, _ = load(vehicle_id, table, s3, bucket)
+    version = max((int(t.get("summary_version", 1)) for t in trips), default=1)
+    if sum(1 for t in trips if int(t.get("summary_version", 1)) == version) < tu.MIN_TRIPS:
+        return "review_early"
+    notes = load_notes(s3, bucket, vehicle_id)
+    try:
+        doc = tu.run(client or _client(ssm), trips, summaries, base, issues, notes,
+                     load_config(s3, bucket, vehicle_id)["settings"], now, os.environ.get("MODEL_ID", ai.MODEL))
+    except ai.AIError as e:
+        print(json.dumps({"ai": "review", "error": str(e)}))
+        return "ai_error"
+    _put_json(s3, bucket, review_key(vehicle_id), doc)
+    print(json.dumps({"ai": "review", "vehicle": vehicle_id, "proposals": len(doc["proposals"]),
+                      "rejected": len(doc["rejected"])}))
+    return "reviewed"
+
+
+def decide(form, vehicle_id, s3, bucket, now):
+    """Accept or dismiss a proposal, or reset a setting to its default. Every value
+    is checked against the bounds again here; the page can't write anything else."""
+    action = (form.get("action") or [""])[0]
+    config = load_config(s3, bucket, vehicle_id)
+    settings, stamp = config["settings"], now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if action == "tune_reset":
+        metric, setting = (form.get("metric") or [""])[0], (form.get("setting") or [""])[0]
+        if setting not in settings.get(metric, {}):
+            return "tune_bad"
+        old = settings[metric].pop(setting)
+        settings = {m: s for m, s in settings.items() if s}
+        default = st.bl.tunable()[metric][setting][0]
+        config["log"].append({"at": stamp, "metric": metric, "setting": setting, "from": old, "to": default,
+                              "why": "reset to the default"})
+        _put_json(s3, bucket, config_key(vehicle_id), {"settings": settings, "log": config["log"][-TUNING_LOG_KEEP:]})
+        return "tune_reset"
+    review = _get_json(s3, bucket, review_key(vehicle_id)) or {}
+    pid = (form.get("pid") or [""])[0]
+    p = next((p for p in review.get("proposals", []) if p.get("id") == pid and p.get("status") == "pending"), None)
+    if p is None:
+        return "tune_bad"
+    if action == "tune_dismiss":
+        p["status"] = "dismissed"
+        _put_json(s3, bucket, review_key(vehicle_id), review)
+        return "tune_dismissed"
+    value = st.bl.clean_setting(p.get("metric"), p.get("setting"), p.get("proposed"))
+    if action != "tune_accept" or value is None:
+        return "tune_bad"
+    current = settings.get(p["metric"], {}).get(p["setting"], st.bl.tunable()[p["metric"]][p["setting"]][0])
+    settings.setdefault(p["metric"], {})[p["setting"]] = value
+    config["log"].append({"at": stamp, "metric": p["metric"], "setting": p["setting"], "from": current, "to": value,
+                          "why": f"accepted from the review of {str(review.get('created_at', ''))[:10]}"})
+    _put_json(s3, bucket, config_key(vehicle_id), {"settings": settings, "log": config["log"][-TUNING_LOG_KEEP:]})
+    p["status"] = "accepted"
+    _put_json(s3, bucket, review_key(vehicle_id), review)
+    return "tune_accepted"
+
+
+def scheduled_reviews(table, s3, bucket, now, client=None, ssm=None):
+    """The monthly EventBridge run: one review per vehicle. Not counted against the daily cap."""
+    if not ai_enabled():
+        return {"tuning_review": "skipped: AI is off"}
+    out = {}
+    for v in _list_prefixes(s3, bucket, VEHICLE_PREFIX):
+        out[v] = run_review(v, table, s3, bucket, now, client, ssm)
+    print(json.dumps({"tuning_review": out}))
+    return {"tuning_review": out}
 
 
 def upload_form(s3, bucket, vehicle_id):
@@ -374,6 +431,15 @@ def _s3_client():
 
 
 def handler(event, context=None, table=None, s3=None, ssm=None, now=None, ai_client=None):
+    if "requestContext" not in event and event.get("tuning_review") is True:
+        # The monthly schedule. A Function URL request always has requestContext,
+        # so this path can't be reached from the internet.
+        if table is None or s3 is None:
+            import boto3
+            table = table or boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+            s3 = s3 or _s3_client()
+        return scheduled_reviews(table, s3, os.environ["DATA_BUCKET"], now or datetime.now(timezone.utc),
+                                 ai_client, ssm)
     method = (event.get("requestContext") or {}).get("http", {}).get("method", "GET")
     qs = event.get("queryStringParameters") or {}
     if method not in ("GET", "POST"):
@@ -407,42 +473,48 @@ def handler(event, context=None, table=None, s3=None, ssm=None, now=None, ai_cli
     def link(**params):
         return "?" + urlencode({**auth, **params})
 
+    def redirect(location):
+        # 303: the browser reloads the page with GET, so a refresh can't re-post.
+        return {"statusCode": 303, "body": "",
+                "headers": {"Location": location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}}
+
     if method == "POST":
         form = _form(event)
         action = ((form or {}).get("action") or [""])[0]
-        if action in ("advise", "ask") and ai_enabled():
-            result = run_ai(action, form, vehicle_id, table, s3, bucket, now or datetime.now(timezone.utc),
-                            ai_client, ssm)
+        when = now or datetime.now(timezone.utc)
+        if action == "advise" and ai_enabled():
+            result = advise(form, vehicle_id, table, s3, bucket, when, ai_client, ssm)
             print(json.dumps({"ai": action, "result": result, "vehicle": vehicle_id}))
             metric = (form.get("issue") or [""])[0]
-            location = (link(v=vehicle_id, i=metric, n=result) + "#next" if action == "advise" and metric in st.METRICS
-                        else link(v=vehicle_id, p="ask", n=result) + ("#latest" if result == "asked" else ""))
-            return {"statusCode": 303, "body": "",
-                    "headers": {"Location": location, "Cache-Control": "no-store",
-                                "Referrer-Policy": "no-referrer"}}
+            return redirect(link(v=vehicle_id, i=metric, n=result) + "#next" if metric in st.METRICS
+                            else link(v=vehicle_id, p="tuning", n=result))
+        if action == "review" and ai_enabled():
+            result = ("ai_limit" if not take_quota(s3, bucket, vehicle_id, when.date())
+                      else run_review(vehicle_id, table, s3, bucket, when, ai_client, ssm))
+            return redirect(link(v=vehicle_id, p="tuning", n=result))
+        if action in ("tune_accept", "tune_dismiss", "tune_reset"):
+            result = decide(form, vehicle_id, s3, bucket, when)
+            print(json.dumps({"tuning": action, "result": result, "vehicle": vehicle_id}))
+            return redirect(link(v=vehicle_id, p="tuning", n=result))
         today = (now or datetime.now(timezone.utc)).date()
         result = "bad" if form is None else save_note(s3, bucket, vehicle_id, form, today)
         print(json.dumps({"service_note": result, "vehicle": vehicle_id}))
         # Back to where the note was added: an issue page's "I tried something" box, or the service log.
         back_to = ((form or {}).get("issue") or [""])[0]
-        location = (link(v=vehicle_id, i=back_to, n=result) + "#tried" if back_to in st.METRICS
-                    else link(v=vehicle_id, n=result) + "#service")
-        # 303: the browser reloads the page with GET, so a refresh can't re-post.
-        return {"statusCode": 303, "body": "",
-                "headers": {"Location": location, "Cache-Control": "no-store",
-                            "Referrer-Policy": "no-referrer"}}
+        return redirect(link(v=vehicle_id, i=back_to, n=result) + "#tried" if back_to in st.METRICS
+                        else link(v=vehicle_id, n=result) + "#service")
 
     issue_metric, page_name = qs.get("i"), qs.get("p")
     if issue_metric is not None and issue_metric not in st.METRICS:
         return NOT_FOUND
-    if page_name not in (None, "issues", "ask"):
+    if page_name not in (None, "issues", "tuning"):
         return NOT_FOUND
-    if page_name == "ask":
-        if not ai_enabled():
-            return NOT_FOUND
-        page = st.build_ask_page(vehicle_id, load_asks(s3, bucket, vehicle_id), now or datetime.now(timezone.utc),
-                                 link(v=vehicle_id), action=link(v=vehicle_id) if can_upload else None,
-                                 message=qs.get("n") if can_upload else None)
+    if page_name == "tuning":
+        page = st.build_tuning_page(vehicle_id, _get_json(s3, bucket, review_key(vehicle_id)),
+                                    load_config(s3, bucket, vehicle_id), now or datetime.now(timezone.utc),
+                                    link(v=vehicle_id), action=link(v=vehicle_id) if can_upload else None,
+                                    message=qs.get("n") if can_upload else None,
+                                    can_review=can_upload and ai_enabled())
         return _response(200, page, headers("form-action 'self'") if can_upload else None)
 
     started = time.monotonic()

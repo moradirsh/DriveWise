@@ -29,16 +29,23 @@ def _iso(t):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def trip_starts():
-    return [NOW - timedelta(days=2 * (N_TRIPS - i), hours=3) for i in range(N_TRIPS)]
+def trip_starts(n=N_TRIPS):
+    return [NOW - timedelta(days=2 * (n - i), hours=3) for i in range(n)]
 
 
-def build(fix_day=None, misfires_stop=False):
+COOLANT_SPIKES = (9, 14, 19, 25)   # trips with a one-off +5 C coolant reading (coolant_spikes=True)
+
+
+def build(fix_day=None, misfires_stop=False, coolant_spikes=False, n_trips=N_TRIPS):
     """(trips, summaries, base_items, issues, notes). fix_day = date string of a coil
-    swap tagged as a fix for the misfire issue; misfires_stop = no misfires after it."""
+    swap tagged as a fix for the misfire issue; misfires_stop = no misfires after it;
+    coolant_spikes = four isolated hot trips that are fine again the next trip;
+    n_trips = a shorter history (the story is scaled to end at NOW either way)."""
     trips, sums = [], []
-    starts = trip_starts()
-    for i, start in enumerate(starts):
+    starts = trip_starts(n_trips)
+    offset = N_TRIPS - n_trips   # keep the story's shape: trip i of the full story
+    for j, start in enumerate(starts):
+        i = j + offset
         tid, s = f"e{i:02d}", _iso(start)
         after_fix = fix_day is not None and s[:10] > fix_day
         cyl1 = 0 if (after_fix and misfires_stop) else (2 + i % 3 if i >= 18 and i % 4 != 1 else 0)
@@ -60,7 +67,7 @@ def build(fix_day=None, misfires_stop=False):
             ("ltft_b1_pct", "warm_cruise", "%"): 8.6 if i >= N_TRIPS - 6 else 2.0 + (i % 3) * 0.39,
             ("ltft_b1_pct", "warm_highway", "%"): 3.1 + (i % 2) * 0.39,
             ("ltft_b1_pct", "warm_idle", "%"): 1.2 + (i % 2) * 0.78,
-            ("coolant_temp_c", "warm_cruise", "degC"): 86 + outside * 0.2,
+            ("coolant_temp_c", "warm_cruise", "degC"): 86 + outside * 0.2 + (5 if coolant_spikes and i in COOLANT_SPIKES else 0),
             ("ctrl_module_v", "all", "V"): 14.2 - outside * 0.037,
             ("battery_soc_pct", "all", "%"): 96 - (i % 3),
             ("ambient_temp_c", "all", "degC"): outside,

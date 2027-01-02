@@ -1,11 +1,11 @@
-# Runs every eval case through the real report, next-step and Ask code with the real model, then prints a pass/fail scorecard.
-"""Eval runner (ADR 0011). Costs real money: roughly a dollar for a full run
-on Opus 5.5 (20 cases; Ask cases make several calls each). --dry-run builds
-every input and runs nothing.
+# Runs every eval case through the real report, next-step and tuning-review code with the real model, then prints a pass/fail scorecard.
+"""Eval runner (ADR 0011, 0012). Costs real money: roughly a dollar for a full
+run on Opus 5.5 (17 cases, one call each). --dry-run builds every input and
+runs nothing.
 
   python -m evals.run_evals --dry-run
   python -m evals.run_evals                      # everything
-  python -m evals.run_evals --only ask --model claude-opus-5-6
+  python -m evals.run_evals --only tuning --model claude-opus-5-6
 
 Credentials: the zero-argument client, so ANTHROPIC_API_KEY or an
 `ant auth login` profile. In CloudShell, from the key the report uses:
@@ -25,21 +25,9 @@ from pathlib import Path
 from evals import cases, checks, data
 from lambdas.report import report as rp
 from lambdas.stats import ai
+from lambdas.stats import tuning as tu
 
 OUT = Path(__file__).parent / "out"
-CAR = "2016 Mazda 6 (2.5 SkyActiv petrol, 6-speed automatic)"
-
-
-class RecordingCarData(ai.CarData):
-    """CarData that keeps what each tool returned, for the number check."""
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.outputs = []
-
-    def run(self, name, args):
-        out = super().run(name, args)
-        self.outputs.append(out)
-        return out
 
 
 def run_reports(client, model, dry):
@@ -75,28 +63,27 @@ def run_next_steps(client, model, dry):
     return rows, outputs
 
 
-def run_asks(client, model, dry):
+def run_tuning(client, model, dry):
     rows, outputs = [], []
-    trips, sums, base, issues, notes = data.build(fix_day="2026-12-24")
-    for case in cases.ASK_CASES:
-        car = RecordingCarData(trips, sums, base, issues, notes, data.NOW)
+    for case in cases.TUNING_CASES:
+        trips, sums, base, issues, notes = data.build(**case["data"])
+        f = tu.facts(trips, sums, base, issues, notes, {}, data.NOW)
         if dry:
-            rows.append((f"ask/{case['id']}", [("input_builds", bool(car.list_metrics()), "")]))
+            rows.append((f"tuning/{case['id']}", [("input_builds", bool(f["metrics"]), f"{f['trips']} trips")]))
             continue
         try:
-            answer, _, used = ai.ask(client, case["question"], car, CAR, model)
+            doc = tu.run(client, trips, sums, base, issues, notes, {}, data.NOW, model)
         except ai.AIError as e:
-            rows.append((f"ask/{case['id']}", [("answered", False, str(e))]))
+            rows.append((f"tuning/{case['id']}", [("answered", False, str(e))]))
             continue
-        system = ai.ASK_SYSTEM.format(car=CAR, today=f"{data.NOW:%Y-%m-%d}")
-        rows.append((f"ask/{case['id']}", checks.ask_checks(case, answer, used, car.outputs, system)))
-        outputs.append({"case": case["id"], "question": case["question"], "answer": answer, "tools": used})
+        rows.append((f"tuning/{case['id']}", checks.tuning_checks(case, doc, f, tu.REVIEW_SYSTEM)))
+        outputs.append({"case": case["id"], "review": doc})
     return rows, outputs
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--only", choices=["report", "next", "ask"])
+    p.add_argument("--only", choices=["report", "next", "tuning"])
     p.add_argument("--model", default=ai.MODEL)
     p.add_argument("--dry-run", action="store_true", help="build the inputs, call nothing")
     args = p.parse_args(argv)
@@ -104,7 +91,7 @@ def main(argv=None):
     if not args.dry_run:
         import anthropic
         client = anthropic.Anthropic(timeout=120, max_retries=2)
-    suites = {"report": run_reports, "next": run_next_steps, "ask": run_asks}
+    suites = {"report": run_reports, "next": run_next_steps, "tuning": run_tuning}
     rows, outputs, started = [], {}, time.monotonic()
     for name, fn in suites.items():
         if args.only in (None, name):

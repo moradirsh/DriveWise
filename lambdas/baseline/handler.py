@@ -11,7 +11,8 @@ Per vehicle:
      version (for example, during a reprocess) are left out until they are
      re-summarized, so a baseline never mixes two summary definitions.
   3. Query GSI1 once per monitored parameter for its SUM items (ADR 0003, pattern 3).
-  4. Run baseline.evaluate_vehicle() and write one item per metric:
+  4. Read the owner's accepted tuning settings (config/vehicle_id=<id>/tuning.json,
+     ADR 0012), run baseline.evaluate_vehicle() with them and write one item per metric:
      PK = VEH#<id>, SK = BASE#<param>#<window>. Each run overwrites the last.
   5. Open, update or close issues (baseline.update_issues) and write each
      changed one: SK = ISSUE#<metric>#<opened>. Closed issues are kept, so
@@ -31,6 +32,7 @@ except ImportError:  # running from repo root (tests)
     from lambdas.baseline import baseline as bl
 
 VEHICLE_PREFIX = "raw/vehicle_id="
+CONFIG_PREFIX = "config/vehicle_id="
 
 
 def to_ddb(x):
@@ -67,7 +69,18 @@ def list_vehicles(s3, bucket):
             return vehicles
 
 
-def run_vehicle(vehicle_id, table, now=None):
+def load_tuning(s3, bucket, vehicle_id):
+    """The accepted settings ({metric: {setting: value}}), {} if none. Lists the exact
+    key first: with ListBucket limited to a prefix, a GET on a missing key is a 403."""
+    key = f"{CONFIG_PREFIX}{vehicle_id}/tuning.json"
+    page = s3.list_objects_v2(Bucket=bucket, Prefix=key)
+    if not any(o["Key"] == key for o in page.get("Contents", [])):
+        return {}
+    body = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    return bl.clean_tuning(body.get("settings"))
+
+
+def run_vehicle(vehicle_id, table, now=None, tuning=None):
     pk = f"VEH#{vehicle_id}"
     trips = _query_all(table, KeyConditionExpression="PK = :pk AND begins_with(SK, :p)",
                        ExpressionAttributeValues={":pk": pk, ":p": "TRIP#"})
@@ -83,7 +96,8 @@ def run_vehicle(vehicle_id, table, now=None):
                                 KeyConditionExpression="GSI1PK = :g",
                                 ExpressionAttributeValues={":g": f"{pk}#PARAM#{param}"})
 
-    results = bl.add_outside_context(bl.evaluate_vehicle(trips, summaries, version), trips, summaries, version)
+    results = bl.add_outside_context(bl.evaluate_vehicle(trips, summaries, version, tuning=tuning),
+                                     trips, summaries, version)
     why = {m.name: m.why for m in bl.MONITORED} | {bl.MISFIRE_METRIC: bl.MISFIRE_WHY}
     computed_at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with table.batch_writer(overwrite_by_pkeys=["PK", "SK"]) as bw:
@@ -109,6 +123,7 @@ def run_vehicle(vehicle_id, table, now=None):
         "vehicle": vehicle_id, "trips": len(trips), "summary_version": version,
         "trips_skipped_old_version": sum(n for v, n in versions.items() if v != version),
         "status": dict(Counter(r["status"] for r in results)),
+        "tuned": sorted(r["metric"] for r in results if r.get("tuned")),
         "flagged": [{"metric": r["metric"], "flags": [f["type"] for f in r["flags"]]}
                     for r in results if r["flags"]],
         "issues_open": sorted(i["metric"] for i in changed if i["status"] == "open"),
@@ -136,10 +151,11 @@ def handler(event, context=None, s3=None, table=None, events=None):
         table = table or boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
         events = events or boto3.client("events")
 
-    vehicles = (event or {}).get("vehicle_ids") or list_vehicles(s3, os.environ["RAW_BUCKET"])
+    bucket = os.environ["RAW_BUCKET"]
+    vehicles = (event or {}).get("vehicle_ids") or list_vehicles(s3, bucket)
     out = []
     for v in vehicles:
-        summary = run_vehicle(v, table)
+        summary = run_vehicle(v, table, tuning=load_tuning(s3, bucket, v))
         print(json.dumps(summary))  # one log line per vehicle; flagged ones are easy to grep
         out.append(summary)
     _announce(events, out)

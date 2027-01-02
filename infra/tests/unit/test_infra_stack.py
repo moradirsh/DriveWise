@@ -231,8 +231,10 @@ def test_baseline_dynamodb_access_is_query_and_write_only(template):
 def test_baseline_can_only_list_raw_folders_not_read_files(template):
     s3_sts = [st for st in _policy_statements(template, "BaselineFn")
               if any(a.startswith("s3:") for a in _actions(st))]
-    assert [_actions(st) for st in s3_sts] == [["s3:ListBucket"]]
-    assert s3_sts[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*"]}}
+    assert [_actions(st) for st in s3_sts] == [["s3:ListBucket"], ["s3:GetObject"]]
+    assert s3_sts[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "config/*"]}}
+    # reads only the accepted tuning settings (ADR 0012), never the CSVs
+    assert "/config/*" in str(s3_sts[1]["Resource"]) and "/raw/" not in str(s3_sts[1]["Resource"])
 
 
 def test_alarm_when_baseline_fails(template):
@@ -289,8 +291,13 @@ def _report_common_checks(sts):
     ddb = {a for a in actions if a.startswith("dynamodb:")}
     assert ddb == {"dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem"}
     s3_sts = [st for st in sts if any(a.startswith("s3:") for a in _actions(st))]
-    assert all("/reports/*" in str(st["Resource"]) for st in s3_sts)
-    assert not any(a.startswith("s3:Get") or a.startswith("s3:Delete") for a in actions)
+    writes = [st for st in s3_sts if any(a.startswith(("s3:Put", "s3:Delete")) for a in _actions(st))]
+    assert writes and all("/reports/*" in str(st["Resource"]) for st in writes)
+    # reads: only the latest tuning review, for the digest (ADR 0012)
+    reads = [st for st in s3_sts if st not in writes]
+    assert all("advice/vehicle_id=*/tuning/*" in str(st.get("Resource", "")) + str(st.get("Condition", ""))
+               for st in reads)
+    assert not any(a.startswith("s3:Delete") for a in actions)
     assert "sns:Publish" in actions
     return actions
 
@@ -387,12 +394,21 @@ def test_stats_lambda_config(template):
                         "ANTHROPIC_KEY_PARAM", "MODEL_ID"}
 
 
+def test_monthly_tuning_review_invokes_the_stats_lambda_with_a_fixed_event(template):
+    rules = [r for r in template.find_resources("AWS::Events::Rule").values()
+             if r["Properties"].get("ScheduleExpression") == "cron(0 12 1 * ? *)"]
+    assert len(rules) == 1
+    [target] = rules[0]["Properties"]["Targets"]
+    assert json.loads(target["Input"]) == {"tuning_review": True}
+
+
 def test_stats_ai_is_off_with_bedrock():
     # The page's AI features use the Anthropic API only; with Bedrock they are off.
     t = _stack(llm_provider="bedrock")
     env = _fn(t, "StatsFn")["Properties"]["Environment"]["Variables"]
     assert "ANTHROPIC_KEY_PARAM" not in env and "MODEL_ID" not in env
     assert "anthropic-api-key" not in str(_policy_statements(t, "StatsFn"))
+    assert "cron(0 12 1 * ? *)" not in json.dumps(t.to_json())  # no monthly review without the key
 
 
 def test_stats_has_one_function_url_without_iam_auth(template):
@@ -412,8 +428,8 @@ def test_stats_permissions_are_read_only_and_scoped(template):
     assert sorted(map(_actions, put)) == [["s3:PutObject"], ["s3:PutObject"], ["s3:PutObject", "s3:DeleteObject"]]
     sign = next(st for st in put if "/raw/*" in str(st["Resource"]))  # to sign uploads (ADR 0009)
     assert _actions(sign) == ["s3:PutObject"] and "reports" not in str(sign["Resource"])
-    advice = next(st for st in put if "/advice/*" in str(st["Resource"]))  # AI answers (ADR 0011)
-    assert _actions(advice) == ["s3:PutObject"]
+    advice = next(st for st in put if "/advice/*" in str(st["Resource"]))  # AI + tuning (ADR 0011, 0012)
+    assert _actions(advice) == ["s3:PutObject"] and "/config/*" in str(advice["Resource"])
     assert "/raw/" not in str(advice["Resource"]) and "notes" not in str(advice["Resource"])
     notes = next(st for st in put if "s3:DeleteObject" in _actions(st))  # service log: notes/ only
     assert "/notes/*" in str(notes["Resource"])
@@ -423,7 +439,8 @@ def test_stats_permissions_are_read_only_and_scoped(template):
     assert "/advice/*" in str(get[0]["Resource"])
     assert "/raw/" not in str(get[0]["Resource"])  # never the raw CSVs
     lst = [st for st in sts if "s3:ListBucket" in _actions(st)]
-    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*", "notes/*", "advice/*"]}}
+    assert lst[0]["Condition"] == {"StringLike": {"s3:prefix": ["raw/*", "reports/*", "notes/*", "advice/*",
+                                                                "config/*"]}}
     ssm = [st for st in sts if "ssm:GetParameter" in _actions(st)]
     assert len(ssm) == 1
     assert "parameter/drivewise/stats-key" in str(ssm[0]["Resource"])

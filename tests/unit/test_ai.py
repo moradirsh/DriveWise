@@ -1,4 +1,4 @@
-"""AI on the stats page (ADR 0011): next step, Ask your car, and their handler routes.
+"""AI on the stats page (ADR 0011): the next step and its handler routes.
 Every model call goes to a fake client; nothing here touches the network."""
 import io
 import json
@@ -106,78 +106,23 @@ def test_fingerprint_changes_with_a_fix_attempt_or_new_flags():
     assert before == same and len({before, fixed, reflagged}) == 3
 
 
-# --- Ask your car ---
-
-def car(its=None, issues=(), notes=()):
-    trips, sums, base = split(its or items())
-    return ai.CarData(trips, sums, base, list(issues), list(notes), NOW)
-
-
-def test_ask_runs_the_tools_and_sends_all_results_back():
-    client = FakeClient(
-        resp(text("Looking."), tool("get_metric_trips", {"metric": "ltft_b1_pct@warm_cruise", "days": 10}, "a"),
-             tool("get_service_log", {}, "b"), stop="tool_use"),
-        resp(text("Fuel trim has been steady around 5%.")))
-    answer, model, used = ai.ask(client, "Is fuel trim steady?", car(notes=[_note(3, "Oil change", ())]))
-    assert answer.startswith("Fuel trim") and used == ["get_metric_trips", "get_service_log"]
-    second = client.calls[1]["messages"]
-    assert second[1]["role"] == "assistant" and second[1]["content"][1].name == "get_metric_trips"
-    results = second[2]["content"]  # both results in one user message, matched by id
-    assert [r["tool_use_id"] for r in results] == ["a", "b"] and not any(r.get("is_error") for r in results)
-    rows = json.loads(results[0]["content"])
-    assert rows["trips"] and all(r["start"] >= "2026-11-27" for r in rows["trips"])  # last 10 days only
-    assert json.loads(results[1]["content"])[0]["note"] == "Oil change"
-    assert "2016 Mazda 6" not in client.calls[0]["system"]  # car name comes from the caller
-    assert all(t["strict"] and t["input_schema"]["additionalProperties"] is False for t in ai.ASK_TOOLS)
-
-
-def test_a_failing_tool_is_reported_to_the_model_not_raised():
-    client = FakeClient(resp(tool("get_nothing", {}), stop="tool_use"), resp(text("Can't tell from the data.")))
-    answer, _, _ = ai.ask(client, "?", car())
-    result = client.calls[1]["messages"][2]["content"][0]
-    assert result["is_error"] is True and "unknown tool" in result["content"]
-    assert answer == "Can't tell from the data."
-
-
-def test_ask_gives_up_after_too_many_rounds_or_a_refusal():
-    loop = FakeClient(*[resp(tool("get_issues", {}), stop="tool_use")] * ai.MAX_ASK_TURNS)
-    with pytest.raises(ai.AIError, match="too many"):
-        ai.ask(loop, "?", car())
-    with pytest.raises(ai.AIError, match="refusal"):
-        ai.ask(FakeClient(resp(tool("get_issues", {}), stop="refusal")), "?", car())
-
-
-def test_car_data_lookups():
-    data = car(misfire_trips(), issues=[MISFIRE], notes=[_note(3)])
-    names = {m["metric"] for m in data.list_metrics()}
-    assert "misfires@trip" in names and "coolant_temp_c@warm_cruise" in names
-    flagged = next(m for m in data.list_metrics() if m["metric"] == "coolant_temp_c@warm_cruise")
-    assert flagged["status"] == "flagged" and flagged["normal"] == {"median": 87.0, "plus_minus": 3.0}
-    mis = data.run("get_misfires", {"days": 400})
-    assert mis["trips_total"] > 0 and mis["cylinder_1_conditions"]["misfires"] > 0
-    [issue] = data.run("get_issues", {})
-    assert issue["fix_attempts"] == [{"date": "2026-12-03", "note": "Swapped coils 1 and 2"}]
-    assert data.run("get_driving", {"days": 400})["trips_total"] == 12
-    with pytest.raises(KeyError):
-        data.run("get_metric_trips", {"days": 5})
-
-
 # --- handler routes ---
 
-class NoSuchKey(Exception):
+class AccessDenied(Exception):
     pass
 
 
 class AIS3(NotesS3):
-    """NotesS3 that also lists advice/ and answers a missing key like S3 does."""
+    """NotesS3 that also lists advice/ and config/. A GET on a missing key there fails
+    with AccessDenied, as it does for a role whose ListBucket is limited to prefixes."""
     def list_objects_v2(self, Bucket, Prefix, Delimiter=None, ContinuationToken=None):
-        if Prefix.startswith("advice/"):
+        if Prefix.startswith(("advice/", "config/")):
             return {"Contents": [{"Key": k} for k in sorted(self.objects) if k.startswith(Prefix)]}
         return super().list_objects_v2(Bucket, Prefix, Delimiter, ContinuationToken)
 
     def get_object(self, Bucket, Key):
-        if Key.startswith("advice/") and Key not in self.objects:
-            raise NoSuchKey(Key)
+        if Key.startswith(("advice/", "config/")) and Key not in self.objects:
+            raise AccessDenied(Key)
         return super().get_object(Bucket, Key)
 
 
@@ -198,39 +143,6 @@ def post(s3, body, client, table=None):
              "queryStringParameters": {"u": UKEY, "v": "mazda6"}, "body": body}
     return h.handler(event, table=table or FakeTable(items(), page_size=100), s3=s3, ssm=KeysSSM(BOTH),
                      now=NOW, ai_client=client)
-
-
-def test_ask_page_needs_ai_on_and_only_the_upload_link_can_ask(ai_env, monkeypatch):
-    s3 = AIS3()
-    up = get(s3, p="ask")
-    assert up["statusCode"] == 200 and "<textarea" in up["body"] and "form-action 'self'" in \
-        up["headers"]["Content-Security-Policy"]
-    assert "p=ask" in get(s3)["body"]  # linked from the upload page's jump bar
-    view = get(s3, u=None, p="ask")
-    assert view["statusCode"] == 200 and "<textarea" not in view["body"]
-    assert "p=ask" not in get(s3, u=None)["body"]
-    monkeypatch.delenv("ANTHROPIC_KEY_PARAM")
-    assert get(s3, p="ask")["statusCode"] == 404
-
-
-def test_asking_stores_the_answer_and_shows_it_escaped(ai_env):
-    s3 = AIS3()
-    client = FakeClient(resp(tool("get_issues", {}), stop="tool_use"), resp(text("No <b>open</b> issues.")))
-    r = post(s3, "action=ask&question=Anything+wrong%3F", client)
-    assert r["statusCode"] == 303 and r["headers"]["Location"].endswith("p=ask&n=asked#latest")
-    [saved] = [json.loads(v) for k, v in s3.objects.items() if "/ask/" in k]
-    assert saved["question"] == "Anything wrong?" and saved["tools"] == ["get_issues"]
-    page = get(s3, p="ask", n="asked")["body"]
-    assert "Anything wrong?" in page and "No &lt;b&gt;open&lt;/b&gt; issues." in page
-    assert "looked up: issues" in page and 'id=latest' in page
-
-
-def test_empty_question_or_used_up_day_makes_no_model_call(ai_env):
-    s3, client = AIS3(), FakeClient()
-    assert post(s3, "action=ask&question=+", client)["headers"]["Location"].endswith("n=ask_bad")
-    s3.objects["advice/vehicle_id=mazda6/count-2026-12-07.json"] = json.dumps({"n": ai.DAILY_LIMIT}).encode()
-    assert post(s3, "action=ask&question=hi", client)["headers"]["Location"].endswith("n=ai_limit")
-    assert client.calls == []
 
 
 def test_next_step_is_saved_shown_and_marked_old_when_the_evidence_changes(ai_env):
@@ -262,11 +174,19 @@ def test_advice_for_a_closed_issue_or_a_model_failure_saves_nothing(ai_env):
     assert not [k for k in s3.objects if "/next/" in k]
 
 
+def test_used_up_day_makes_no_model_call(ai_env):
+    s3, client = AIS3(), FakeClient()
+    s3.objects["advice/vehicle_id=mazda6/count-2026-12-07.json"] = json.dumps({"n": ai.DAILY_LIMIT}).encode()
+    table = FakeTable(items() + [_issue()], page_size=100)
+    r = post(s3, "action=advise&issue=coolant_temp_c%40warm_cruise", client, table)
+    assert r["headers"]["Location"].endswith("n=ai_limit#next") and client.calls == []
+
+
 def test_without_the_model_key_the_ai_actions_do_nothing(monkeypatch):
     monkeypatch.setenv("UPLOAD_KEY_PARAM", "/drivewise/upload-key")
     s3, client = AIS3(), FakeClient()
-    r = post(s3, "action=ask&question=hi", client)
-    assert r["headers"]["Location"].endswith("n=bad#service") and client.calls == []
+    r = post(s3, "action=advise&issue=coolant_temp_c%40warm_cruise", client)
+    assert r["headers"]["Location"].endswith("n=bad#tried") and client.calls == []  # treated as a bad note
     table = FakeTable(items() + [_issue()], page_size=100)
     assert "Suggest next step" not in get(s3, table, i="coolant_temp_c@warm_cruise")["body"]
 

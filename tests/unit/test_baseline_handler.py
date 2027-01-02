@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from decimal import Decimal
+import pytest
 
 from lambdas.baseline import handler as h
 
@@ -45,15 +46,27 @@ class FakeTable:
 
 
 class FakeS3:
-    def __init__(self, vehicles):
-        self.vehicles = vehicles
+    def __init__(self, vehicles, objects=None):
+        self.vehicles, self.objects = vehicles, objects or {}
 
-    def list_objects_v2(self, Bucket, Prefix, Delimiter, ContinuationToken=None):
+    def list_objects_v2(self, Bucket, Prefix, Delimiter=None, ContinuationToken=None):
+        if Delimiter is None:  # exact-key listing before a GET (tuning settings)
+            return {"Contents": [{"Key": k} for k in self.objects if k.startswith(Prefix)]}
         i = int(ContinuationToken or 0)
         out = {"CommonPrefixes": [{"Prefix": f"{Prefix}{self.vehicles[i]}/"}]}
         if i + 1 < len(self.vehicles):
             out["NextContinuationToken"] = str(i + 1)
         return out
+
+
+    def get_object(self, Bucket, Key):
+        import io
+        return {"Body": io.BytesIO(json.dumps(self.objects[Key]).encode())}
+
+
+@pytest.fixture(autouse=True)
+def _bucket(monkeypatch):
+    monkeypatch.setenv("RAW_BUCKET", "bucket")
 
 
 class FakeEvents:

@@ -250,7 +250,7 @@ def evaluate(metric, points):
     return out
 
 
-def evaluate_misfires(trips, version):
+def evaluate_misfires(trips, version, min_trips=MISFIRE_MIN_TRIPS):
     """repeat_cylinder check on the per-trip misfire counts (TRIP item "misfires",
     emission-failure counter by cylinder), same result shape as evaluate()."""
     logged = sorted((t for t in trips if int(t.get("summary_version", 1)) == version
@@ -267,24 +267,31 @@ def evaluate_misfires(trips, version):
     for i in range(max(len(c) for c in per_cyl)):
         counts = [c[i] if i < len(c) else 0 for c in per_cyl]
         trips_with = sum(n > 0 for n in counts)
-        if trips_with >= MISFIRE_MIN_TRIPS:
+        if trips_with >= min_trips:
             first = next(t["start"] for t, n in zip(recent, counts) if n > 0)
             out["flags"].append({"type": "repeat_cylinder", "cylinder": i + 1, "value": trips_with,
                                  "trips_checked": len(recent), "misfires": sum(counts), "since": first})
     if out["flags"]:
         out["status"] = "flagged"
-    elif len(logged) < MISFIRE_MIN_TRIPS:
+    elif len(logged) < min_trips:
         out["status"] = "insufficient_data"
     else:
         out["status"] = "ok"
     return out
 
 
-def evaluate_vehicle(trips, summaries, version, metrics=MONITORED):
+def evaluate_vehicle(trips, summaries, version, metrics=MONITORED, tuning=None):
     """All monitored metrics for one vehicle, plus the misfire rule.
-    trips/summaries are raw DynamoDB items."""
-    return ([evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]
-            + [evaluate_misfires(trips, version)])
+    trips/summaries are raw DynamoDB items. tuning = the owner's accepted settings
+    ({metric: {setting: value}}, see clean_tuning); a tuned result carries "tuned"."""
+    tuning = clean_tuning(tuning)
+    metrics, min_trips = apply_tuning(tuning, metrics)
+    results = ([evaluate(m, trip_points(trips, summaries, m, version)) for m in metrics]
+               + [evaluate_misfires(trips, version, min_trips)])
+    for r in results:
+        if r["metric"] in tuning:
+            r["tuned"] = dict(tuning[r["metric"]])
+    return results
 
 
 # Issues: one record per stretch of time a metric stays flagged.
@@ -366,3 +373,52 @@ def add_outside_context(results, trips, summaries, version):
         r["outside"] = {"latest_c": round(now_c, 1), "learned_c": [round(lo, 1), round(hi, 1)],
                         "beyond": "hotter" if now_c > hi else "colder" if now_c < lo else None}
     return results
+
+
+# Tuning (ADR 0012): settings the owner accepted from the monthly review. Only
+# these can change, and only within these bounds. Fixed safety limits (low/high)
+# and the rule shapes never change here; neither does anything for a limits-only
+# metric. Bounds are multiples of the floor written in MONITORED, so a tuned car
+# stays within a factor of the engineering judgement behind it.
+FLOOR_BOUNDS = (0.5, 3.0)
+MISFIRE_MIN_TRIPS_BOUNDS = (2, 4)   # of MISFIRE_RECENT trips
+
+
+def tunable():
+    """{metric: {setting: (default, lowest, highest)}} for everything that can be tuned."""
+    out = {m.name: {"floor": (m.floor, round(m.floor * FLOOR_BOUNDS[0], 4), round(m.floor * FLOOR_BOUNDS[1], 4))}
+           for m in MONITORED if m.drift}
+    out[MISFIRE_METRIC] = {"min_trips": (MISFIRE_MIN_TRIPS, *MISFIRE_MIN_TRIPS_BOUNDS)}
+    return out
+
+
+def clean_setting(metric, setting, value):
+    """The value as stored (float floor, int min_trips), or None if it isn't allowed."""
+    allowed = tunable().get(metric, {}).get(setting)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if allowed is None or not allowed[1] <= value <= allowed[2]:
+        return None
+    return int(value) if setting == "min_trips" and value.is_integer() else \
+        None if setting == "min_trips" else round(value, 4)
+
+
+def clean_tuning(tuning):
+    """Known metrics and settings within bounds only, {metric: {setting: value}}."""
+    out = {}
+    for metric, settings in (tuning or {}).items():
+        for setting, value in (settings or {}).items():
+            v = clean_setting(metric, setting, value)
+            if v is not None:
+                out.setdefault(metric, {})[setting] = v
+    return out
+
+
+def apply_tuning(tuning, metrics=MONITORED):
+    """(metrics with tuned floors, misfire min_trips). tuning must be clean_tuning() output."""
+    from dataclasses import replace
+    tuned = [replace(m, floor=tuning[m.name]["floor"]) if "floor" in tuning.get(m.name, {}) else m
+             for m in metrics]
+    return tuned, tuning.get(MISFIRE_METRIC, {}).get("min_trips", MISFIRE_MIN_TRIPS)

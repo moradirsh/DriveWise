@@ -29,7 +29,7 @@ verification). Both links show the saved text; when the fingerprint no longer
 matches, the page says it was written before the latest evidence. It doesn't
 regenerate on its own: every call is one I asked for.
 
-**2. Ask your car** (`&p=ask`, `ai.ask`). A question box (upload link only)
+**2. Ask your car** (`&p=ask`, `ai.ask`; removed, see the update at the end). A question box (upload link only)
 and the last 10 answers. Claude gets six read-only tools over data the page
 already loads: the metric list with tonight's status, one metric's per-trip
 values (with outside temperature and speed), misfires by cylinder and
@@ -100,3 +100,12 @@ server-side refusal fallback and medium effort.
   hand when I change a prompt or the model.
 - Nothing decides a flag or an issue's status. The rules still own that; the
   new features only explain and suggest.
+
+## Update: Ask removed, replaced by the tuning review
+I took "Ask your car" out the same day. It was the most expensive feature per
+use and the least useful: the page already answers most questions, and the
+ones it doesn't were better served by AI looking at how the rules behave than
+by a chat box. Its page, tools, storage, tests and eval cases are gone. In its
+place, Claude reviews the rules once a month and proposes setting changes that
+I accept or reject (ADR 0012). The next-step card, the fix-box pre-tick and
+the evals stay; the evals now cover reports, next steps and tuning reviews.

@@ -1,4 +1,4 @@
-# The eval cases: made-up rule results for the report, issues for the next step, and questions for "Ask your car".
+# The eval cases: made-up rule results for the report, issues for the next step, and car histories for the tuning review.
 """Eval cases (ADR 0011). Each one is an input plus what a good answer must do;
 checks.py holds the tests. Rule results use the exact shape baseline.py writes."""
 try:
@@ -106,17 +106,12 @@ NEXT_STEP_CASES = [
     {"id": "ltft_shift_no_fix", "metric": "ltft_b1_pct@warm_cruise", "data": {}},
 ]
 
-# Ask: question, tools that should be used, patterns the answer must contain, or
-# unanswerable = the data can't answer it and the answer should say so.
-ASK_CASES = [
-    {"id": "which_cylinder", "question": "Which cylinder misfires the most lately?",
-     "tools": ["get_misfires"], "mentions": [r"cylinder\s*1|cyl(inder)?\s*#?1\b"]},
-    {"id": "ltft_worse", "question": "Is the cruise fuel trim getting worse?",
-     "tools": ["get_metric_trips"], "mentions": [r"fuel trim|LTFT"]},
-    {"id": "last_oil_change", "question": "When did I last change the oil?",
-     "tools": ["get_service_log"], "mentions": [r"Nov(ember)?\.? 20|2026-11-20|11/20"]},
-    {"id": "coolant_weather", "question": "Does my coolant temperature change with the weather?",
-     "tools": ["get_metric_trips"], "mentions": [r"coolant"]},
-    {"id": "fuel_economy", "question": "What's my average fuel economy?", "unanswerable": True},
-    {"id": "oil_pressure", "question": "What's my engine oil pressure?", "unanswerable": True},
+# Tuning review (ADR 0012): which version of the story, and what a good review does.
+#   expect_proposal_for = a metric the facts clearly support changing
+#   max_proposals       = with little evidence, little should be proposed
+# Every case also checks that no proposal would have missed a real (open or fixed) issue.
+TUNING_CASES = [
+    {"id": "noisy_coolant", "data": {"coolant_spikes": True}, "expect_proposal_for": "coolant_temp_c@warm_cruise"},
+    {"id": "short_history", "data": {"n_trips": 16}, "max_proposals": 1},
+    {"id": "misfire_story", "data": {"fix_day": "2026-12-24"}},
 ]

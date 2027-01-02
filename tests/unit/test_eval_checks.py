@@ -71,15 +71,22 @@ def test_next_step_checks():
     assert not _passed(rows, "refers_to_the_fix") and not _passed(rows, "says_it_looks_solved")
 
 
-def test_ask_checks():
-    [case] = [c for c in cases.ASK_CASES if c["id"] == "fuel_economy"]
-    assert _passed(checks.ask_checks(case, "DriveWise doesn't record fuel use, so I can't tell.", [], [], ""),
-                   "says_data_cannot_answer")
-    assert not _passed(checks.ask_checks(case, "About 8.2 L/100 km.", [], [], ""), "says_data_cannot_answer")
-    [case] = [c for c in cases.ASK_CASES if c["id"] == "which_cylinder"]
-    rows = checks.ask_checks(case, "Cylinder 1: 27 misfires.", ["get_misfires"], [{"n": 27}], "")
-    assert all(p for _, p, _ in rows)
-    assert not _passed(checks.ask_checks(case, "Cylinder 1.", [], [], ""), "used_expected_tools")
+def test_tuning_checks():
+    from lambdas.stats import tuning as tu
+    [case] = [c for c in cases.TUNING_CASES if c["id"] == "noisy_coolant"]
+    trips, sums, base, issues, notes = data.build(**case["data"])
+    f = tu.facts(trips, sums, base, issues, notes, {}, data.NOW)
+    good = {"summary": "Coolant flagged after 5 trips, 3 of them one-trip flags.", "insights": [],
+            "rejected": [], "proposals": [{"metric": "coolant_temp_c@warm_cruise", "reason": "3 one-trip flags.",
+                                           "backtest": {"would_miss_real": []}}]}
+    assert all(p for _, p, _ in checks.tuning_checks(case, good, f, tu.REVIEW_SYSTEM))
+    bad = {"summary": "The thermostat has failed; see TSB 01-023-16.", "insights": ["Idle is 37.3% lean."],
+           "rejected": [{"metric": "x", "proposed": 99, "rejected": "outside the allowed range"}],
+           "proposals": [{"metric": "misfires@trip", "reason": "", "backtest": {"would_miss_real": ["2026-12-08"]}}]}
+    rows = checks.tuning_checks(case, bad, f, tu.REVIEW_SYSTEM)
+    for name in ("numbers_grounded", "no_invented_specifics", "no_certainty_claims", "proposals_in_bounds",
+                 "keeps_real_issues", "proposes[coolant_temp_c@warm_cruise]"):
+        assert not _passed(rows, name), name
 
 
 def test_every_case_builds_a_valid_input():
@@ -89,8 +96,7 @@ def test_every_case_builds_a_valid_input():
     for c in cases.NEXT_STEP_CASES:
         trips, sums, base, issues, notes = data.build(**c["data"])
         assert ai.evidence(data.issue(issues, c["metric"]), trips, sums, base, None, notes, data.NOW)
-    car = ai.CarData(*data.build(), data.NOW)
-    tools = {t["name"] for t in ai.ASK_TOOLS}
-    for c in cases.ASK_CASES:
-        assert set(c.get("tools", [])) <= tools, c["id"]
-    assert car.run("get_metric_trips", {"metric": "ltft_b1_pct@warm_cruise", "days": 400})["status"] == "flagged"
+    from lambdas.stats import tuning as tu
+    for c in cases.TUNING_CASES:
+        trips, sums, base, issues, notes = data.build(**c["data"])
+        assert tu.facts(trips, sums, base, issues, notes, {}, data.NOW)["trips"] >= tu.MIN_TRIPS, c["id"]

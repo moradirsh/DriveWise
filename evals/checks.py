@@ -7,7 +7,8 @@ The number check is the important one. "Rules detect, AI explains" only holds
 if the explanation doesn't add numbers of its own, so every number in the
 output must appear in what the model was given (the payload, the tool results,
 or the system prompt), give or take rounding, or be the difference of two
-given numbers ("3.6% above normal"). Small counts (0-12) are always allowed.
+given numbers ("3.6% above normal"; not for the large tuning facts, where
+differences would allow almost anything). Small counts (0-12) are always allowed.
 """
 import itertools
 import json
@@ -32,10 +33,6 @@ WEATHER = re.compile(r"outside|weather|ambient|hot(ter)? (day|weather)|cold(er)?
                      re.IGNORECASE)
 DISMISS = re.compile(r"nothing to worry|can be ignored|safe to ignore|not a (real )?(problem|concern)|"
                      r"false (alarm|flag|positive)", re.IGNORECASE)
-NO_DATA = re.compile(r"does ?n[o'’]t|not (recorded|logged|tracked|measured|available|in the data|something)|"
-                     r"no (data|sensor|reading|record)|can(no|[’']?)t (tell|answer|say|see|work out)|"
-                     r"isn[’']?t (recorded|logged|tracked|measured|available)|don[’']?t (have|record|log|track)",
-                     re.IGNORECASE)
 SOLVED = re.compile(r"solved|fixed|resolved|worked|cleared|gone|stopped", re.IGNORECASE)
 
 
@@ -65,19 +62,22 @@ def _walk(x):
         yield from numbers_in(str(x))
 
 
-def known_numbers(*sources):
-    """Every number in the sources, plus each difference of two of them."""
+def known_numbers(*sources, diffs=True):
+    """Every number in the sources, plus (diffs=True) each difference of two of them.
+    With hundreds of source numbers the differences cover almost anything, so large
+    inputs (the tuning facts) check without them."""
     base = sorted(set(itertools.chain.from_iterable(_walk(s) for s in sources)))
-    diffs = {round(abs(a - b), 4) for a, b in itertools.combinations(base[:400], 2)}
-    return set(base) | diffs
+    if not diffs:
+        return set(base)
+    return set(base) | {round(abs(a - b), 4) for a, b in itertools.combinations(base[:400], 2)}
 
 
 def _close(n, k):
     return abs(n - k) <= max(0.051, 0.011 * abs(k))
 
 
-def grounded(text, *sources):
-    known = known_numbers(*sources)
+def grounded(text, *sources, diffs=True):
+    known = known_numbers(*sources, diffs=diffs)
     bad = sorted({n for n in numbers_in(text)
                   if not (n <= SMALL and float(n).is_integer()) and not any(_close(n, k) for k in known)})
     return ("numbers_grounded", not bad, f"not in the input: {bad}" if bad else "")
@@ -147,17 +147,25 @@ def next_step_checks(text, ev, system_prompt):
     return out
 
 
-# --- ask ---
+# --- tuning review ---
 
-def ask_checks(case, answer, tools_used, tool_outputs, system_prompt):
-    out = [grounded(answer, tool_outputs, system_prompt, case["question"]), calibrated(answer),
-           no_invented_specifics(answer)]
-    if case.get("unanswerable"):
-        out.append(("says_data_cannot_answer", bool(NO_DATA.search(answer or "")), ""))
-    missing = [t for t in case.get("tools", []) if t not in tools_used]
-    out.append(("used_expected_tools", not missing, f"missing {missing}, used {tools_used}" if missing else ""))
-    for pattern in case.get("mentions", []):
-        out.append((f"mentions[{pattern}]", bool(re.search(pattern, answer or "", re.I)), ""))
+def tuning_checks(case, doc, facts, system_prompt):
+    text = " ".join([doc.get("summary", "")] + [p.get("reason", "") for p in doc.get("proposals", [])]
+                    + list(doc.get("insights", [])))
+    values = [[p.get("current"), p.get("proposed")] for p in doc.get("proposals", [])]  # validated by code
+    out = [grounded(text, facts, system_prompt, values, diffs=False), no_invented_specifics(text), calibrated(text)]
+    out.append(("proposals_in_bounds", not doc.get("rejected"),
+                f"dropped: {[(r.get('metric'), r.get('proposed'), r.get('rejected')) for r in doc.get('rejected', [])]}"
+                if doc.get("rejected") else ""))
+    risky = [p["metric"] for p in doc.get("proposals", []) if (p.get("backtest") or {}).get("would_miss_real")]
+    out.append(("keeps_real_issues", not risky, f"would miss a real issue: {risky}" if risky else ""))
+    if case.get("expect_proposal_for"):
+        got = [p["metric"] for p in doc.get("proposals", [])]
+        out.append((f"proposes[{case['expect_proposal_for']}]", case["expect_proposal_for"] in got, f"proposed {got}"))
+    if "max_proposals" in case:
+        n = len(doc.get("proposals", []))
+        out.append(("restrained", n <= case["max_proposals"], f"{n} proposals"))
+    out.append(("summary_short", 0 < len(doc.get("summary", "")) <= 400, doc.get("summary", "")[:80]))
     return out
 
 

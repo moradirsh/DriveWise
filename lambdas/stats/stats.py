@@ -410,6 +410,8 @@ def _card(metric, points, base, unit, t0, t1, monitored, show_trend=True, marks=
         facts.append(f"Normal {_fmt(center)} ± {_fmt(thr)} {unit}")
     if points:
         facts.append(f"Latest {_fmt_for(metric.param, points[-1][1])} {unit}")
+    if monitored and (base or {}).get("tuned"):
+        facts.append("Tuned: " + ", ".join(f"{k.replace('_', ' ')} {_fmt(float(v))}" for k, v in base["tuned"].items()))
     limits = (metric.low, metric.high) if monitored else (None, None)
     if any(lim is not None for lim in limits):
         lo_txt = f"{_fmt(metric.low)}" if metric.low is not None else ""
@@ -1293,17 +1295,107 @@ def _tried_card(issue, now, action, message=None):
 
 
 # Claude on the page (ADR 0011): upload link only, on demand, capped per day.
-ASK_MAX_CHARS = 300
-AI_MESSAGES = {"advised": "Next step updated.", "asked": "Answered below.",
-               "ask_bad": f"Type a question first (up to {ASK_MAX_CHARS} characters).",
+AI_MESSAGES = {"advised": "Next step updated.",
                "ai_error": "Claude couldn't answer just now. Try again in a minute.",
-               "ai_limit": "Today's limit for AI suggestions and questions is used up. Try again tomorrow."}
-ASK_EXAMPLES = ("Is cylinder 4 misfiring more than a month ago?",
-                "Does coolant temperature follow the outside temperature?",
-                "How long does the engine take to warm up on cold mornings?",
-                "Did anything change after the last oil change?")
-TOOL_NAMES = {"list_metrics": "metric list", "get_metric_trips": "trip values", "get_misfires": "misfires",
-              "get_issues": "issues", "get_service_log": "service log", "get_driving": "driving"}
+               "ai_limit": "Today's limit for AI calls is used up. Try again tomorrow."}
+
+
+# Tuning (ADR 0012): the rules' settings, the monthly review's proposals, the change log.
+TUNING_MESSAGES = {"reviewed": "Review finished.", "review_early": "Not enough trips for a review yet.",
+                   "tune_accepted": "Accepted. It takes effect at tonight's run (11:00 UTC).",
+                   "tune_dismissed": "Dismissed.", "tune_reset": "Back to the default from tonight's run.",
+                   "tune_bad": "That change isn't available any more."}
+SETTING_UNITS = {"ltft_b1_pct": "%", "coolant_temp_c": "°C", "ctrl_module_v": "V",
+                 "battery_resistance_mohm": "mΩ", "battery_soc_pct": "%", "rpm_per_kph": "rpm per km/h"}
+SETTING_LABELS = {"floor": "Smallest change flagged", "min_trips": "Misfire trips needed (of 5)"}
+
+
+def _setting_text(metric, setting, value):
+    unit = "" if setting == "min_trips" else SETTING_UNITS.get(metric.split("@")[0], "")
+    return f"{round(float(value), 3):g} {unit}".strip()  # exact: 0.15 V must not show as 0.1
+
+
+def _proposal(p, action):
+    title = TITLES.get(p["metric"], p["metric"])
+    change = (f'{escape(SETTING_LABELS.get(p["setting"], p["setting"]))}: '
+              f'{escape(_setting_text(p["metric"], p["setting"], p["current"]))} → '
+              f'<b>{escape(_setting_text(p["metric"], p["setting"], p["proposed"]))}</b>')
+    warn = (p.get("backtest") or {}).get("would_miss_real")
+    status = p.get("status", "pending")
+    if status == "pending" and action:
+        buttons = "".join(f'<form class="inline" method="post" action="{escape(action)}">'
+                          f'<input type="hidden" name="action" value="{a}"><input type="hidden" name="pid" '
+                          f'value="{escape(p["id"])}"><button type="submit"{cls}>{label}</button></form> '
+                          for a, label, cls in (("tune_accept", "Accept", ""), ("tune_dismiss", "Dismiss", ' class="quiet"')))
+        foot = f'<div class="actions">{buttons}</div>'
+    else:
+        foot = f'<p class="meta">{escape(status.capitalize())}</p>'
+    return (f'<li class="proposal"><div><b>{escape(title)}</b></div><p>{change}</p>'
+            f'<p>{escape(p.get("reason", ""))}</p>'
+            f'<p class="meta{" bad" if warn else ""}">{escape(p.get("backtest_text", ""))}</p>{foot}</li>')
+
+
+def build_tuning_page(vehicle_id, review, config, now, back="?", action=None, message=None, can_review=False):
+    """The rules' tunable settings, the latest monthly review, and every change made."""
+    msg = message if message in TUNING_MESSAGES else message if message in AI_MESSAGES else None
+    msg_html = (f'<p class="meta" role="status">{escape(TUNING_MESSAGES.get(msg) or AI_MESSAGES.get(msg))}</p>'
+                if msg else "")
+    run = ""
+    if can_review and action:
+        run = (f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="review">'
+               '<button type="submit">Run review now</button></form>'
+               '<p class="meta">Takes up to a minute and uses one of today\'s AI calls.</p>')
+    if review:
+        props = review.get("proposals") or []
+        dropped = review.get("rejected") or []
+        insights = "".join(f"<li>{escape(i)}</li>" for i in review.get("insights") or [])
+        review_html = (f'<p class="meta">{escape(_when_text(review.get("created_at"), "%b %d %Y"))} · '
+                       f'{int(review.get("trips", 0))} trips</p>{_paras(review.get("summary"))}'
+                       + (f'<h3 class="sub">Noticed</h3><ul class="insights">{insights}</ul>' if insights else "")
+                       + '<h3 class="sub">Proposed changes</h3>'
+                       + (f'<ul class="proposals">{"".join(_proposal(p, action) for p in props)}</ul>' if props
+                          else '<p class="empty">No changes proposed.</p>')
+                       + (f'<p class="meta">{len(dropped)} more dropped for being outside what can be tuned.</p>'
+                          if dropped else ""))
+    else:
+        review_html = '<p class="empty">No review yet. One runs on the 1st of each month.</p>'
+    settings, rows = config.get("settings") or {}, []
+    for metric, opts in bl.tunable().items():
+        for setting, (default, lo, hi) in opts.items():
+            now_v = settings.get(metric, {}).get(setting)
+            reset = ""
+            if now_v is not None and action:
+                reset = (f'<form class="inline" method="post" action="{escape(action)}">'
+                         '<input type="hidden" name="action" value="tune_reset">'
+                         f'<input type="hidden" name="metric" value="{escape(metric)}">'
+                         f'<input type="hidden" name="setting" value="{escape(setting)}">'
+                         '<button class="quiet" type="submit">Reset</button></form>')
+            shown = _setting_text(metric, setting, now_v if now_v is not None else default)
+            rows.append(f'<tr><td>{escape(TITLES.get(metric, metric))}<br><span class="meta">'
+                        f'{escape(SETTING_LABELS[setting])}</span></td>'
+                        f'<td>{"<b>" + escape(shown) + "</b> (tuned)" if now_v is not None else escape(shown)}'
+                        f'{reset}</td><td class="meta">{escape(_setting_text(metric, setting, lo))} to '
+                        f'{escape(_setting_text(metric, setting, hi))}</td></tr>')
+    log = "".join(f'<li>{escape(_when_text(e.get("at"), "%b %d %Y"))}: {escape(TITLES.get(e.get("metric"), str(e.get("metric"))))}, '
+                  f'{escape(SETTING_LABELS.get(e.get("setting"), str(e.get("setting"))).lower())} '
+                  f'{escape(_setting_text(str(e.get("metric")), str(e.get("setting")), e.get("from", 0)))} → '
+                  f'{escape(_setting_text(str(e.get("metric")), str(e.get("setting")), e.get("to", 0)))} '
+                  f'<span class="meta">({escape(str(e.get("why", "")))})</span></li>'
+                  for e in reversed(config.get("log") or []))
+    body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
+            f'<header><h1>Tuning</h1><p class="meta">How sensitive the rules are · page built '
+            f'{now:%b %d %H:%M} UTC</p></header>{msg_html}'
+            f'<section class="card" id="review"><h2>Latest review</h2>{review_html}{run}</section>'
+            f'<section class="card"><h2>Settings</h2><table><tr><th>Rule</th><th>Now</th><th>Allowed</th></tr>'
+            f'{"".join(rows)}</table></section>'
+            f'<section class="card"><h2>Changes</h2>'
+            f'{"<ul class=notes>" + log + "</ul>" if log else "<p class=empty>No changes yet: every rule uses its default.</p>"}'
+            '</section>'
+            '<p class="meta">Once a month, code replays the rules over every trip and collects how each one '
+            'behaved. Claude reads that and may propose a setting change; code then replays the history with '
+            'the proposed value to show what it would have flagged and missed. Nothing changes until you accept '
+            'it. Fixed safety limits can\'t be tuned, and every setting stays inside the allowed range.</p>')
+    return _html(f"Tuning · DriveWise {vehicle_id}", body)
 
 
 def _when_text(iso, fmt):
@@ -1317,37 +1409,6 @@ def _paras(text):
     """Model text as escaped paragraphs: blank line = new paragraph, newline = <br>."""
     blocks = [b.strip() for b in str(text or "").replace("\r", "").split("\n\n") if b.strip()]
     return "".join(f'<p>{"<br>".join(escape(line) for line in b.splitlines())}</p>' for b in blocks)
-
-
-def build_ask_page(vehicle_id, asks, now, back="?", action=None, message=None):
-    """"Ask your car": a question box (upload link only) and the recent answers,
-    newest first. asks = [{"question", "answer", "tools", "created_at"}]."""
-    msg = f'<p class="meta" role="status">{escape(AI_MESSAGES[message])}</p>' if message in AI_MESSAGES else ""
-    form = ""
-    if action:
-        examples = "".join(f"<li>{escape(q)}</li>" for q in ASK_EXAMPLES)
-        form = (f'<section class="card"><h2>Ask a question</h2>{msg}'
-                f'<form method="post" action="{escape(action)}"><input type="hidden" name="action" value="ask">'
-                f'<textarea name="question" maxlength="{ASK_MAX_CHARS}" rows="3" required '
-                'placeholder="e.g. Has the idle fuel trim changed since the new plugs?"></textarea>'
-                '<button type="submit">Ask</button></form>'
-                '<p class="meta">Takes up to a minute. Claude looks up the stored trip summaries, rule results, '
-                'issues and service log, and answers only from them. It can\'t change anything.</p>'
-                f'<details class="hint"><summary>Examples</summary><ul>{examples}</ul></details></section>')
-    rows = []
-    for i, a in enumerate(asks):
-        looked = ", ".join(dict.fromkeys(TOOL_NAMES.get(t, t) for t in a.get("tools") or ()))
-        rows.append(f'<section class="card answer"{" id=latest" if i == 0 else ""}>'
-                    f'<h2>{escape(a.get("question", ""))}</h2>{_paras(a.get("answer"))}'
-                    f'<p class="meta">{escape(_when_text(a.get("created_at"), "%b %d %H:%M"))} UTC'
-                    f'{" · looked up: " + escape(looked) if looked else ""}</p></section>')
-    answers = "".join(rows) or '<p class="empty">No questions asked yet.</p>'
-    body = (f'<p><a href="{escape(back)}">← {escape(vehicle_id)}</a></p>'
-            f'<header><h1>Ask your car</h1><p class="meta">Answers written by Claude from DriveWise data · '
-            f'page built {now:%b %d %H:%M} UTC</p></header>{form}{answers}'
-            '<p class="meta">The rules decide what is flagged; answers only explain the data. '
-            'Numbers in an answer come from the lookups listed under it.</p>')
-    return _html(f"Ask · DriveWise {vehicle_id}", body)
 
 
 def _next_step_card(issue, advice, current_fp, action):
@@ -1545,8 +1606,10 @@ details.report[open]>summary .head h2::after{content:" ▾"}
 .issuelink.bad{color:var(--bad);border-color:currentColor}
 .verify{margin:6px 0;font-size:14px}.verify.verified{color:var(--good)}.verify.not_confirmed{color:var(--bad)}
 .fixtag{font-size:12px;color:var(--muted)}.fixbox{display:block;margin:6px 0;font-size:14px}
-textarea{display:block;width:100%;box-sizing:border-box;font:inherit;font-size:15px;padding:6px;margin:0 0 8px}
-.advice p,.answer p{margin:6px 0;line-height:1.45}.answer h2{font-size:16px}
+.advice p{margin:6px 0;line-height:1.45}
+.proposals,.insights{padding-left:0;list-style:none}.proposal{border-top:1px solid var(--grid);padding:8px 0}
+.proposal p{margin:4px 0}h3.sub{font-size:14px;margin:12px 0 4px;text-transform:none;letter-spacing:0}
+button.quiet{background:transparent;color:var(--text);border:1px solid var(--grid)}.actions{margin-top:6px}
 .dims{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px 16px}
 .dim .meta{margin:8px 0 2px}
 .brow{display:grid;grid-template-columns:9.5em minmax(0,1fr) 2em;align-items:center;gap:6px;font-size:13px;margin:2px 0}
@@ -1619,7 +1682,6 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
               and m.param not in TRANSMISSION_PARAMS]
     electrical = [m for m in bl.MONITORED if m.param.startswith(("battery", "ctrl"))]
     last_txt = f"last drive {_parse(last):%b %d %H:%M} UTC" if last else "no drives yet"
-    ask_link = f'<a href="{escape(link(v=vehicle_id, p="ask"))}">Ask</a>' if upload else ""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -1631,7 +1693,7 @@ def build_page(vehicle_id, trips, summaries, base_items, report, now, range_key=
         '<nav class="jump" aria-label="Sections"><a href="#sec-engine">Engine</a><a href="#sec-transmission">'
         'Transmission</a><a href="#sec-electrical">Electrical</a><a href="#sec-driving">Driving</a>'
         '<a href="#sec-context">Context</a>'
-        f'{ask_link}</nav>'
+        f'<a href="{escape(link(v=vehicle_id, p="tuning"))}">Tuning</a></nav>'
         f'{_issues_link(issues, link(r=range_key, v=vehicle_id, p="issues"))}'
         f'{_upload_block(upload)}'
         f'<div class="tiles">{tiles}</div>'

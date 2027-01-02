@@ -130,6 +130,20 @@ def stats_link(vehicle_id, ssm=None):
     return f"{url}?{urlencode({'k': key, 'v': vehicle_id})}"
 
 
+def latest_tuning_review(s3, vehicle_id):
+    """The latest tuning review (ADR 0012), or None. Never raises: a missing or
+    unreadable review must not stop the digest."""
+    bucket, key = os.environ.get("REPORT_BUCKET"), f"advice/vehicle_id={vehicle_id}/tuning/latest.json"
+    try:
+        page = s3.list_objects_v2(Bucket=bucket, Prefix=key)
+        if not any(o["Key"] == key for o in page.get("Contents", [])):
+            return None
+        return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    except Exception as e:
+        print(json.dumps({"tuning_review_error": type(e).__name__}))
+        return None
+
+
 def _query_all(table, pk, prefix):
     items, kw = [], {"KeyConditionExpression": "PK = :pk AND begins_with(SK, :p)",
                      "ExpressionAttributeValues": {":pk": pk, ":p": prefix}}
@@ -187,6 +201,7 @@ def handler(event, context=None, table=None, s3=None, sns=None, claude=None, now
         week = None
         if digest:  # the weekly digest also summarises the week (and warns if no drives came in)
             week = rp.week_summary(_query_all(table, pk, "TRIP#"), _query_all(table, pk, "ISSUE#"), when)
+            week["tuning"] = rp.tuning_summary(latest_tuning_review(s3, vehicle_id), when)
         subject, body = rp.render_email(vehicle_id, report, level, kind, day,
                                         stats_link(vehicle_id, ssm), week)
         key = f"reports/vehicle_id={vehicle_id}/{day}_{kind}.json"

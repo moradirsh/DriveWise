@@ -276,6 +276,17 @@ def week_summary(trips, issues, now):
     }
 
 
+def tuning_summary(review, now):
+    """For the digest: proposals still waiting, and the insights of a review from this
+    week (ADR 0012). None when there's nothing to say."""
+    if not isinstance(review, dict) or not review.get("created_at"):
+        return None
+    pending = sum(1 for p in review.get("proposals") or [] if p.get("status") == "pending")
+    fresh = _when(review["created_at"]) >= now - timedelta(days=WEEK_DAYS)
+    insights = [str(i) for i in review.get("insights") or []] if fresh else []
+    return {"pending": pending, "insights": insights} if pending or insights else None
+
+
 def _week_lines(w):
     lines = []
     if w["last_drive"] is None or w["days_since_last"] >= NO_UPLOAD_DAYS:
@@ -288,6 +299,12 @@ def _week_lines(w):
         lines.append("No open issues.")
     if w["closed"]:
         lines.append("Closed this week: " + "; ".join(c["name"] for c in w["closed"]))
+    t = w.get("tuning")
+    if t and t["insights"]:
+        lines += ["", "Noticed this month (from the tuning review, not flags):"] + [f"- {i}" for i in t["insights"]]
+    if t and t["pending"]:
+        lines.append(f"{t['pending']} proposed rule setting change{'s' if t['pending'] != 1 else ''} "
+                     "waiting for you on the Tuning page.")
     return lines + [""]
 
 
@@ -307,7 +324,10 @@ def render_email(vehicle_id, report, level, kind, day, stats_link=None, week=Non
         lines += ["Data notes: " + report["data_notes"], ""]
     if stats_link:
         lines += ["Charts for every metric: " + stats_link,
-                  "All issues and fixes: " + stats_link + "&p=issues", ""]
+                  "All issues and fixes: " + stats_link + "&p=issues"]
+        if week and week.get("tuning"):
+            lines.append("Tuning: " + stats_link + "&p=tuning")
+        lines.append("")
     lines.append("Flags come from fixed rules (docs/decisions/0005).")
     subject = f"DriveWise {vehicle_id} {kind} {day}: {title}"
     return subject[:100], "\n".join(lines)
